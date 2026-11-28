@@ -15,6 +15,16 @@
 
 qpb_spinor_field mscongrad_temp_vecs[QPB_MSCONGRAD_NUMB_TEMP_VECS + MAX_NUMB_SHIFTS];
 
+/* Recompute the true residual of every shift after convergence (default on) */
+static int final_residual_check = 1;
+
+void
+qpb_mscongrad_set_final_residual_check(int on)
+{
+  final_residual_check = on;
+  return;
+}
+
 void
 qpb_mscongrad_init(int numb_shifts)
 {
@@ -296,23 +306,26 @@ qpb_mscongrad(qpb_spinor_field *x, qpb_spinor_field b, void * gauge,
   t = qpb_stop_watch(t);
   qpb_double res_s[ns];
 
-  dslash_count+=1;
-  dslash_func(y, x[0], dslash_args);
-  dslash_count+=1;
-  dslash_func(w, y, dslash_args);
-  qpb_spinor_axpy(w, c_sigma0, x[0], w);
-  qpb_spinor_xmy(r, b, w);
-  qpb_spinor_xdotx(&res_norm, r);
-  for(int s=0; s<ns; s++)
+  if(final_residual_check)
     {
-      qpb_complex shift = (qpb_complex){sigmas[s+1], 0.};
       dslash_count+=1;
-      dslash_func(y, x[s+1], dslash_args);
+      dslash_func(y, x[0], dslash_args);
       dslash_count+=1;
       dslash_func(w, y, dslash_args);
-      qpb_spinor_axpy(w, shift, x[s+1], w);
+      qpb_spinor_axpy(w, c_sigma0, x[0], w);
       qpb_spinor_xmy(r, b, w);
-      qpb_spinor_xdotx(&res_s[s], r);
+      qpb_spinor_xdotx(&res_norm, r);
+      for(int s=0; s<ns; s++)
+	{
+	  qpb_complex shift = (qpb_complex){sigmas[s+1], 0.};
+	  dslash_count+=1;
+	  dslash_func(y, x[s+1], dslash_args);
+	  dslash_count+=1;
+	  dslash_func(w, y, dslash_args);
+	  qpb_spinor_axpy(w, shift, x[s+1], w);
+	  qpb_spinor_xmy(r, b, w);
+	  qpb_spinor_xdotx(&res_s[s], r);
+	}
     }
 
   if(iters==max_iter)
@@ -326,9 +339,14 @@ qpb_mscongrad(qpb_spinor_field *x, qpb_spinor_field b, void * gauge,
 
   print(" After %d iterations msCG converged, t = %g secs\n", iters, t);
   print(" Total number of dslash applications %d\n", dslash_count);
-  print(" Shift = %10g, residual = %e, relative = %e\n", sigmas[0], res_norm, res_norm / b_norm);
-  for(int s=0; s<ns; s++)
-    print(" Shift = %10g, residual = %e, relative = %e\n", sigmas[s+1], res_s[s], res_s[s] / b_norm);
+  if(final_residual_check)
+    {
+      print(" Shift = %10g, residual = %e, relative = %e\n", sigmas[0], res_norm, res_norm / b_norm);
+      for(int s=0; s<ns; s++)
+	{
+	  print(" Shift = %10g, residual = %e, relative = %e\n", sigmas[s+1], res_s[s], res_s[s] / b_norm);
+	}
+    }
   
   if(which_dslash_op == QPB_DSLASH_STANDARD)
     {

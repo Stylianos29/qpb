@@ -5,4 +5,5 @@ void qpb_mscongrad_init(int );
 int qpb_mscongrad(qpb_spinor_field *, qpb_spinor_field, void *,
 		  qpb_clover_term, qpb_double, int, qpb_double *, qpb_double, qpb_double, int);
 void qpb_mscongrad_finalize(int );
+void qpb_mscongrad_set_final_residual_check(int );
 #endif /* _QPB_MSCONGRAD_H */

@@ -17,14 +17,13 @@ usage(char *argv[])
   return;
 }
 
-/* Diagonal KL orders: nested f11(f11(X)) and the equivalent f44(X) */
-#define INNER_KL_ORDER 1
-#define REFERENCE_KL_ORDER 4
+/* Largest diagonal KL order the pfrac code can hold (MSCG_NUMB_TEMP_VECS) */
+#define MAX_KL_ORDER 20
 
 #define OUTER_CG_NUMB_TEMP_VECS 4
 
 
-/* y = Y x, with Y = f11(X). The pfrac function returns g5 f11(X) x. */
+/* y = Y x, with Y = fnn(X). The pfrac function returns g5 fnn(X) x. */
 static void
 Y_op(qpb_spinor_field y, qpb_spinor_field x)
 {
@@ -131,11 +130,11 @@ outer_congrad(qpb_spinor_field z, qpb_spinor_field b, qpb_spinor_field *tmp, \
 
 
 /*
- * y = f11(Y) x = Y [ x/3 + (8/9) z ],  with (Y^2 + 1/3) z = x  and Y = f11(X),
- * i.e. y = f11(f11(X)) x = f44(X) x. Uses tmp[0..5].
+ * y = f11(Y) x = Y [ x/3 + (8/9) z ],  with (Y^2 + 1/3) z = x  and Y = fnn(X),
+ * i.e. y = f11(fnn(X)) x = f_{3n+1,3n+1}(X) x. Uses tmp[0..5].
  */
 static void
-nested_f11_f11(qpb_spinor_field y, qpb_spinor_field x, qpb_spinor_field *tmp, \
+nested_f11_fnn(qpb_spinor_field y, qpb_spinor_field x, qpb_spinor_field *tmp, \
                qpb_double epsilon, int max_iter)
 {
   qpb_spinor_field z = tmp[OUTER_CG_NUMB_TEMP_VECS];
@@ -272,7 +271,23 @@ main(int argc, char *argv[])
       error("%s\n", "11"); 
       exit(QPB_PARSER_ERROR);
     }
-  
+
+  int inner_kl_iters;
+  if(sscanf(qpb_parse("Inner KL iters"), "%d", &inner_kl_iters)!=1)
+    {
+      error("error parsing for %s\n",
+	    "Inner KL iters");
+      exit(QPB_PARSER_ERROR);
+    }
+  if(inner_kl_iters<1 || 3*inner_kl_iters+1>MAX_KL_ORDER)
+    {
+      error("Inner KL iters must be between 1 and %d, quiting\n", \
+                                                      (MAX_KL_ORDER-1)/3);
+      exit(QPB_PARAMETERS_ERROR);
+    }
+  /* f11(fnn(X)) = f_{3n+1,3n+1}(X) */
+  int reference_kl_iters = 3*inner_kl_iters+1;
+
   qpb_double ape_alpha;
   if(sscanf(qpb_parse("APE alpha"), "%lf", &ape_alpha)!=1)
     {
@@ -486,9 +501,9 @@ main(int argc, char *argv[])
       break;
     }
   print(" KL class = %d\n", 11);
-  print(" Inner KL iters = %d\n", INNER_KL_ORDER);
+  print(" Inner KL iters = %d\n", inner_kl_iters);
   print(" Outer KL iters = %d\n", 1);
-  print(" Reference KL iters = %d\n", REFERENCE_KL_ORDER);
+  print(" Reference KL iters = %d\n", reference_kl_iters);
   print(" Mu = %.3f\n", scaling_factor);
   
   qpb_rng_init(seed);
@@ -575,7 +590,7 @@ main(int argc, char *argv[])
       break;
     }
   
-  /* 0..5: outer CG and nested f11(f11), 6: f44 reference, 7: difference */
+  /* 0..5: outer CG and nested f11(fnn), 6: reference, 7: difference */
   qpb_spinor_field temp_vecs[8];
   for(int i=0; i<8; i++)
     temp_vecs[i] = qpb_spinor_field_init();
@@ -589,10 +604,12 @@ main(int argc, char *argv[])
   qpb_double *diffs;
   diffs = qpb_alloc(sizeof(qpb_double)*n_vec);
 
-  /* Nested route: f11(f11(X)) eta, inner f11 = pfrac with KL iters = 1 */
+  /* Nested route: f11(fnn(X)) eta, inner fnn = pfrac with KL iters = n.
+     The inner msCG skips its final true-residual check. */
   qpb_overlap_kl_pfrac_init(solver_arg_links, clover_term, kl_class, \
-                            INNER_KL_ORDER, rho, c_sw, mass, scaling_factor, \
+                            inner_kl_iters, rho, c_sw, mass, scaling_factor, \
                             epsilon, max_iters);
+  qpb_mscongrad_set_final_residual_check(0);
 
   qpb_double t = qpb_stop_watch(0);
 
@@ -600,7 +617,7 @@ main(int argc, char *argv[])
   {
     print("\n");
 
-    nested_f11_f11(signX[i], eta[i], temp_vecs, outer_epsilon, outer_max_iters);
+    nested_f11_fnn(signX[i], eta[i], temp_vecs, outer_epsilon, outer_max_iters);
 
     qpb_double signX_norm, eta_norm;
     qpb_spinor_xdotx(&signX_norm, signX[i]);
@@ -614,17 +631,18 @@ main(int argc, char *argv[])
   print("\n");
   print(" Done, %d vectors in t = %f sec\n", n_vec, t);
   qpb_overlap_kl_pfrac_finalize();
+  qpb_mscongrad_set_final_residual_check(1);
 
   print(" || Sign^2(X) ||^2 values (per stochastic source):\n");
   for(int i=0; i<n_vec; i++)
     print(" %4d %e\n", i, diffs[i]);
   free(diffs);
 
-  /* Identity check: || f11(f11(X)) eta - f44(X) eta ||^2 / || eta ||^2 */
+  /* Identity check: || f11(fnn(X)) eta - f_{3n+1,3n+1}(X) eta ||^2 / || eta ||^2 */
   print("\n");
-  print(" Identity check against KL iters = %d:\n", REFERENCE_KL_ORDER);
+  print(" Identity check against KL iters = %d:\n", reference_kl_iters);
   qpb_overlap_kl_pfrac_init(solver_arg_links, clover_term, kl_class, \
-                            REFERENCE_KL_ORDER, rho, c_sw, mass, scaling_factor, \
+                            reference_kl_iters, rho, c_sw, mass, scaling_factor, \
                             epsilon, max_iters);
 
   for(int i=0; i<n_vec; i++)
@@ -643,8 +661,9 @@ main(int argc, char *argv[])
     qpb_spinor_xdotx(&diff_norm, diff);
     qpb_spinor_xdotx(&eta_norm, eta[i]);
 
-    print(" Identity check vector = %d / %d, || f11(f11(X)) - f44(X) ||^2 = %.16e\n", \
-                                              i+1, n_vec, diff_norm/eta_norm);
+    print(" Identity check vector = %d / %d, || f11(f%d%d(X)) - f%d%d(X) ||^2 = %.16e\n", \
+          i+1, n_vec, inner_kl_iters, inner_kl_iters, reference_kl_iters, \
+          reference_kl_iters, diff_norm/eta_norm);
   }
   qpb_overlap_kl_pfrac_finalize();
 
