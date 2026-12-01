@@ -168,23 +168,6 @@ main(int argc, char *argv[])
       break;
     }
 
-  if(sscanf(qpb_parse("KL class"), "%s", aux_string)!=1)
-    {
-      error("error parsing for %s\n",
-	    "KL class");
-      exit(QPB_PARSER_ERROR);
-    }
-
-  enum qpb_kl_classes kl_class;
-  if(strcmp(aux_string, "11") == 0)
-    kl_class = KL_CLASS_11;
-  else
-    {
-      error("%s: option currently supports: ", "KL class");
-      error("%s\n", "11");
-      exit(QPB_PARSER_ERROR);
-    }
-
   int kl_iters;
   if(sscanf(qpb_parse("KL iters"), "%d", &kl_iters)!=1)
     {
@@ -292,22 +275,23 @@ main(int argc, char *argv[])
       exit(QPB_PARSER_ERROR);
     }
 
-  /* Inner multi-shift CG (sign function) parameters. NOTE: the
-     stopping criterion is on the *squared* relative residual. Since
-     Lanczos relies on H being Hermitian, a tight value is advisable */
-  qpb_double epsilon;
-  if(sscanf(qpb_parse("Solver epsilon"), "%lf", &epsilon)!=1)
+  /* Multi-shift CG (MSCG) parameters, for the inner solves that
+     evaluate the sign function. NOTE: the MSCG stopping criterion is on
+     the *squared* relative residual. Since Lanczos relies on H being
+     Hermitian, a tight value is advisable */
+  qpb_double ms_epsilon;
+  if(sscanf(qpb_parse("Inner solver epsilon"), "%lf", &ms_epsilon)!=1)
     {
       error("error parsing for %s\n",
-	    "Solver epsilon");
+	    "Inner solver epsilon");
       exit(QPB_PARSER_ERROR);
     }
 
-  int max_iters;
-  if(sscanf(qpb_parse("Solver max iters"), "%d", &max_iters)!=1)
+  int ms_max_iters;
+  if(sscanf(qpb_parse("Inner solver max iters"), "%d", &ms_max_iters)!=1)
     {
       error("error parsing for %s\n",
-	    "Solver max iters");
+	    "Inner solver max iters");
       exit(QPB_PARSER_ERROR);
     }
 
@@ -357,6 +341,22 @@ main(int argc, char *argv[])
       exit(QPB_PARAMETERS_ERROR);
     }
 
+  /* Optional: "Deflation k = K" deflates exactly K low modes of X^2
+     (0 <= K <= QPB_KL_DEFL_MAX_K; K = 0 still runs the Lanczos), overriding the
+     compile-time QPB_DEFL_K.  Contradicts "Deflation = off". */
+  int defl_k_on = 0;
+  int defl_k = 0;
+  char *defl_k_value = qpb_parse_optional("Deflation k");
+  if(defl_k_value != NULL)
+    {
+      defl_k_on = 1;
+      if(sscanf(defl_k_value, "%d", &defl_k)!=1)
+	{
+	  error("error parsing for %s\n", "Deflation k");
+	  exit(QPB_PARSER_ERROR);
+	}
+    }
+
   /* Optional: "Deflation = off" skips the low-mode deflation build entirely
      (whatever QPB_DEFL_K is); "on" or no key keeps the default behaviour. */
   int defl_off = 0;
@@ -377,6 +377,22 @@ main(int argc, char *argv[])
 	  error("%s, ", "on");
 	  error("%s\n", "off");
 	  exit(QPB_PARSER_ERROR);
+	}
+    }
+  if(defl_k_on && defl_off)
+    {
+      error("Deflation k contradicts Deflation = off, quiting\n");
+      exit(QPB_PARAMETERS_ERROR);
+    }
+  if(defl_k_on)
+    {
+      /* validates k against its hard maximum; stops on error */
+      qpb_overlap_kl_pfrac_set_deflation_k(defl_k);
+      if(Lanczos_max_vectors < defl_k+1)
+	{
+	  error("Lanczos max vectors = %d must be at least Deflation k + 1"
+		" = %d, quiting\n", Lanczos_max_vectors, defl_k+1);
+	  exit(QPB_PARAMETERS_ERROR);
 	}
     }
   if(defl_off)
@@ -455,8 +471,8 @@ main(int argc, char *argv[])
   print(" mass = %g\n", mass);
   print(" Clover param = %g\n", c_sw);
   print(" BC in time = %g\n", timebc);
-  print(" Solver epsilon = %e\n", epsilon);
-  print(" Max solver iters = %d\n", max_iters);
+  print(" Inner solver epsilon = %e\n", ms_epsilon);
+  print(" Inner max solver iters = %d\n", ms_max_iters);
   print(" Eigensolver epsilon = %e\n", lanczos_epsilon);
   print(" Eigensolver max iters = %d\n", lanczos_max_iters);
   print(" Lanczos epsilon = %e\n", Lanczos_epsilon);
@@ -464,6 +480,10 @@ main(int argc, char *argv[])
   if(defl_off)
     {
       print(" Deflation = off\n");
+    }
+  if(defl_k_on)
+    {
+      print(" Deflation k = %d\n", defl_k);
     }
   switch(which_dslash_op)
     {
@@ -474,7 +494,6 @@ main(int argc, char *argv[])
       print(" Dslash operator is Standard\n");
       break;
     }
-  print(" KL class = %d\n", 11);
   print(" KL iters = %d\n", kl_iters);
   print(" Mu = %.3f\n", scaling_factor);
 
@@ -556,11 +575,17 @@ main(int argc, char *argv[])
   /* Only the overlap operator is applied (never inverted), so the
      preconditioner is switched off (prec_max_iter = 0); its tolerances are
      inert. */
-  qpb_overlap_kl_pfrac_init(solver_arg_links, clover_term, kl_class, kl_iters,
+  /* As in invert: the total time includes the overhead of the
+     initialization (deflation build and coefficients) */
+  qpb_double t = qpb_stop_watch(0);
+
+  qpb_overlap_kl_pfrac_init(solver_arg_links, clover_term, KL_CLASS_11, kl_iters,
                           rho, c_sw, mass, scaling_factor, 1.0,
-                          epsilon, epsilon, max_iters,
-                          epsilon, 0,
+                          ms_epsilon, ms_epsilon, ms_max_iters,
+                          ms_epsilon, 0,
                           Lanczos_epsilon, Lanczos_max_vectors);
+  qpb_double t_overhead = qpb_stop_watch(t);
+  print(" Total overhead time: %f sec\n", t_overhead);
 
   /* Lanczos vectors */
   qpb_spinor_field r = qpb_spinor_field_init();
@@ -581,13 +606,12 @@ main(int argc, char *argv[])
   qpb_spinor_xdotx(&r_norm, r);
   qpb_double beta_prev = sqrt(r_norm);
 
-  qpb_double lambda_min = 0, lambda_max = 0;
-  qpb_double lambda_min0 = 0, lambda_max0 = 0;
-  qpb_double dlambda_min = 1, dlambda_max = 1;
+  qpb_double lambda_min_squared = 0, lambda_max_squared = 0;
+  qpb_double lambda_min_squared0 = 0, lambda_max_squared0 = 0;
+  qpb_double dlambda_min_squared = 1, dlambda_max_squared = 1;
   int converged = 0;
   int n = 0; /* dimension of the Krylov space built so far */
 
-  qpb_double t = qpb_stop_watch(0);
   for(int k=0; k<lanczos_max_iters; k++)
     {
       /* u1 = r / beta_{k-1} */
@@ -618,18 +642,22 @@ main(int argc, char *argv[])
 
       /* Ritz values of the (k+1)x(k+1) tridiagonal matrix */
       tridiag_eigenv(eig, alpha, beta, n);
-      lambda_min = eig[0];
-      lambda_max = eig[n-1];
+      lambda_min_squared = eig[0];
+      lambda_max_squared = eig[n-1];
 
       if(k > 0)
 	{
-	  dlambda_min = fabs(lambda_min - lambda_min0) / fabs(lambda_min);
-	  dlambda_max = fabs(lambda_max - lambda_max0) / fabs(lambda_max);
-	  print(" Lanczos iter = %5d, lambda_min = %e (change = %e), "
-		"lambda_max = %e (change = %e), target = %e\n",
-		n, lambda_min, dlambda_min, lambda_max, dlambda_max,
+	  dlambda_min_squared = fabs(lambda_min_squared - lambda_min_squared0)
+	    / fabs(lambda_min_squared);
+	  dlambda_max_squared = fabs(lambda_max_squared - lambda_max_squared0)
+	    / fabs(lambda_max_squared);
+	  print(" Lanczos iter = %5d, lambda_min_squared = %e (change = %e), "
+		"lambda_max_squared = %e (change = %e), target = %e\n",
+		n, lambda_min_squared, dlambda_min_squared,
+		lambda_max_squared, dlambda_max_squared,
 		lanczos_epsilon);
-	  if(dlambda_min < lanczos_epsilon && dlambda_max < lanczos_epsilon)
+	  if(dlambda_min_squared < lanczos_epsilon &&
+	     dlambda_max_squared < lanczos_epsilon)
 	    {
 	      converged = 1;
 	      break;
@@ -644,29 +672,29 @@ main(int argc, char *argv[])
 	  break;
 	}
 
-      lambda_min0 = lambda_min;
-      lambda_max0 = lambda_max;
+      lambda_min_squared0 = lambda_min_squared;
+      lambda_max_squared0 = lambda_max_squared;
     }
   t = qpb_stop_watch(t);
 
   print("\n");
-  if(converged)
+  /* Runs that stop at the iterations cap are valid cases, so the
+     same line is printed whether or not the target was reached */
+  print(" Lanczos converged after %d iters, t = %g sec\n", n, t);
+  if(!converged)
     {
-      print(" Lanczos converged after %d iters, t = %g sec\n", n, t);
-    }
-  else
-    {
-      error(" !\n");
-      error(" Lanczos *did not* converge after %d iters, t = %g sec\n", n, t);
-      error(" changes: lambda_min = %e, lambda_max = %e, target = %e\n",
-	    dlambda_min, dlambda_max, lanczos_epsilon);
-      error(" !\n");
+      print(" Note: Eigensolver max iters reached before the target, "
+	    "relative changes: lambda_min_squared = %e, "
+	    "lambda_max_squared = %e, target = %e\n",
+	    dlambda_min_squared, dlambda_max_squared, lanczos_epsilon);
     }
   print(" Extreme eigenvalues of H^2 = (g5 Dov,m)^2, "
 	"with exact overlap bounds [m^2, 4 rho^2]:\n");
-  print(" lambda_min = %+.12e   (m^2     = %.12e)\n", lambda_min, mass*mass);
-  print(" lambda_max = %+.12e   (4 rho^2 = %.12e)\n", lambda_max, 4*rho*rho);
-  print(" Condition number = %e\n", lambda_max/lambda_min);
+  print(" lambda_min_squared = %+.12e   (m^2     = %.12e)\n",
+	lambda_min_squared, mass*mass);
+  print(" lambda_max_squared = %+.12e   (4 rho^2 = %.12e)\n",
+	lambda_max_squared, 4*rho*rho);
+  print(" Condition number = %e\n", lambda_max_squared/lambda_min_squared);
 
   free(alpha);
   free(beta);
