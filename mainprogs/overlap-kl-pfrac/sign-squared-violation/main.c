@@ -278,11 +278,25 @@ main(int argc, char *argv[])
       timebc = 1;
     }
 
-  qpb_double scaling_factor;
-  if(sscanf(qpb_parse("Scaling factor"), "%lf", &scaling_factor)!=1)
+  /* "Scaling factor" is either a number mu > 0, which evaluates the KL rational
+     at X/sqrt(mu), or "optimum": mu is then the minimax optimum for the
+     undeflated spectrum [theta_{k+1}, theta_max] of the deflation build. */
+  qpb_double scaling_factor = 1.0;
+  int scaling_optimum = 0;
   {
-    error("error parsing for %s\n", "Mu");
-    exit(QPB_PARSER_ERROR);
+    char word[QPB_MAX_STRING];
+    if(sscanf(qpb_parse("Scaling factor"), "%s", word)!=1)
+      {
+	error("error parsing for %s\n", "Scaling factor");
+	exit(QPB_PARSER_ERROR);
+      }
+    if(strcmp(word, "optimum") == 0 || strcmp(word, "\"optimum\"") == 0)
+      scaling_optimum = 1;
+    else if(sscanf(word, "%lf", &scaling_factor)!=1)
+      {
+	error("%s: should be a number or \"optimum\"\n", "Scaling factor");
+	exit(QPB_PARSER_ERROR);
+      }
   }
 
   /* Deflation subspace build: the Lanczos pass that produces the low modes of
@@ -310,9 +324,8 @@ main(int argc, char *argv[])
     }
 
   /* Optional: choose the deflation k from a spectral target instead of the
-     compile-time QPB_DEFL_K -- the smallest k with sqrt(theta_{k+1}) >=
-     min(target, mu/sqrt(theta_max)) (|X| units, mu = Scaling factor), capped at
-     k_max.  Both keys absent => compile-time k. */
+     compile-time QPB_DEFL_K -- the smallest k with sqrt(theta_{k+1}) >= target
+     (|X| units), capped at k_max.  Both keys absent => behaviour unchanged. */
   int defl_target_on = 0;
   qpb_double defl_lambda_target = 0.1;
   int defl_k_max = 64;
@@ -334,6 +347,20 @@ main(int argc, char *argv[])
 	{
 	  error("error parsing for %s\n",
 		"Deflation k max");
+	  exit(QPB_PARSER_ERROR);
+	}
+    }
+  /* Optional: "Deflation k = K" deflates exactly K low modes of X^2
+     (0 <= K <= QPB_KL_DEFL_MAX_K; K = 0 still runs the Lanczos), overriding the
+     compile-time QPB_DEFL_K.  Contradicts the target keys and "Deflation = off". */
+  int defl_k_on = 0;
+  int defl_k = 0;
+  if((opt_value = qpb_parse_optional("Deflation k")) != NULL)
+    {
+      defl_k_on = 1;
+      if(sscanf(opt_value, "%d", &defl_k)!=1)
+	{
+	  error("error parsing for %s\n", "Deflation k");
 	  exit(QPB_PARSER_ERROR);
 	}
     }
@@ -366,8 +393,33 @@ main(int argc, char *argv[])
 	    "Deflation k max keys, quiting\n");
       exit(QPB_PARAMETERS_ERROR);
     }
+  if(defl_k_on && (defl_off || defl_target_on))
+    {
+      error("Deflation k contradicts Deflation = off and the Deflation lambda "
+	    "target / Deflation k max keys, quiting\n");
+      exit(QPB_PARAMETERS_ERROR);
+    }
+  if(defl_k_on)
+    {
+      /* validates k against its hard maximum; stops on error */
+      qpb_overlap_kl_pfrac_set_deflation_k(defl_k);
+      if(Lanczos_max_vectors < defl_k+1)
+	{
+	  error("Lanczos max vectors = %d must be at least Deflation k + 1"
+		" = %d, quiting\n", Lanczos_max_vectors, defl_k+1);
+	  exit(QPB_PARAMETERS_ERROR);
+	}
+    }
+  if(defl_off && scaling_optimum)
+    {
+      error("Scaling factor = optimum needs the deflation Lanczos: use "
+	    "\"Deflation k = 0\" instead of \"Deflation = off\", quiting\n");
+      exit(QPB_PARAMETERS_ERROR);
+    }
   if(defl_off)
     qpb_overlap_kl_pfrac_disable_deflation();
+  if(scaling_optimum)
+    qpb_overlap_kl_pfrac_set_optimum_scaling();
   if(defl_target_on)
     {
       /* validates both values against their hard maxima; stops on error */
@@ -439,6 +491,10 @@ main(int argc, char *argv[])
     {
       print(" Deflation = off\n");
     }
+  if(defl_k_on)
+    {
+      print(" Deflation k = %d\n", defl_k);
+    }
   if(defl_target_on)
     {
       print(" Deflation lambda target = %g\n", defl_lambda_target);
@@ -455,7 +511,14 @@ main(int argc, char *argv[])
     }
   print(" KL class = %d\n", 11);
   print(" KL iters = %d\n", kl_iters);
-  print(" Mu = %.3f\n", scaling_factor);
+  if(scaling_optimum)
+    {
+      print(" Mu = optimum\n");
+    }
+  else
+    {
+      print(" Mu = %.3f\n", scaling_factor);
+    }
   
   qpb_rng_init(seed);
   problem_params.timebc = timebc;

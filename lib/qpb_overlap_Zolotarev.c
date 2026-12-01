@@ -116,13 +116,12 @@
  *
  *  Optional spectral target (qpb_overlap_Zolotarev_set_deflation_target, called
  *  before init; overrides QPB_DEFL_K):  k is the smallest number of modes with
- *  sqrt(theta_{k+1}) >= lambda_eff, capped at k_max, where
- *      lambda_eff = min(lambda_target, mu/sqrt(theta_max)),
- *  mu is the scaling_factor passed to init and theta_max the largest Ritz value
- *  of X^2 from the build's own Lanczos (before delta_max).  The second bound,
- *  theta_{k+1} >= mu^2/theta_max, mirrors the KL module for comparisons: it is
- *  where a KL rational of X/sqrt(mu) is as accurate at theta_{k+1} as at
- *  theta_max.  mu enters ONLY this choice of k, never the Zolotarev tables.
+ *  sqrt(theta_{k+1}) >= lambda_target, capped at k_max.  With the shrunk
+ *  interval this bounds the Zolotarev interval from below by lambda_target^2.
+ *
+ *  Optional fixed k (qpb_overlap_Zolotarev_set_deflation_k, called before
+ *  init; overrides QPB_DEFL_K):  exactly k modes are deflated; k = 0 still runs
+ *  the build's Lanczos, so the interval is [theta_1, lambda_max^2].
  *
  *  Optional off switch (qpb_overlap_Zolotarev_disable_deflation, called before
  *  init): no deflation build at all; the interval then comes from
@@ -207,8 +206,11 @@ static int              defl_built = 0;      /* has V been built for this config
    Unset => k is the compile-time QPB_DEFL_K, exactly as before. */
 static int              defl_target_set    = 0;
 static qpb_double       defl_lambda_target = 0.;  /* in |X| units */
-static qpb_double       defl_mu            = 1.;  /* init's scaling_factor */
 static int              defl_k_max         = 0;   /* cap on k     */
+
+/* Optional runtime k (qpb_overlap_Zolotarev_set_deflation_k); overrides QPB_DEFL_K. */
+static int              defl_k_set         = 0;
+static int              defl_k_req         = 0;
 
 /* Deflation switched off entirely (qpb_overlap_Zolotarev_disable_deflation). */
 static int              defl_disabled      = 0;
@@ -462,23 +464,13 @@ X_op(qpb_spinor_field y, qpb_spinor_field x)
 }
 
 
-/* Effective |X| target: min(lambda_target, mu/sqrt(theta_max)). */
-INLINE qpb_double
-defl_effective_target(qpb_double theta_max)
-{
-  qpb_double mu_bound = defl_mu/sqrt(theta_max);
-  return (mu_bound < defl_lambda_target) ? mu_bound : defl_lambda_target;
-}
-
-
 /* Target-mode k for the current Ritz values eig[0..m-1] (ascending): the
-   number with theta < lambda_eff^2, capped at k_max and at m-1 (theta_{k+1}
-   must exist).  eig[m-1] is the current estimate of theta_max. */
+   number with theta < lambda_target^2, capped at k_max and at m-1 (theta_{k+1}
+   must exist). */
 INLINE int
 defl_k_for_target(qpb_double *eig, int m)
 {
-  qpb_double lambda_eff = defl_effective_target(eig[m-1]);
-  qpb_double t2 = lambda_eff*lambda_eff;
+  qpb_double t2 = defl_lambda_target*defl_lambda_target;
   int k = 0;
   while(k < m && eig[k] < t2)
     k++;
@@ -513,6 +505,11 @@ qpb_overlap_Zolotarev_set_deflation_target(qpb_double lambda_target, int k_max)
       error("Deflation target requested while deflation is switched off, quiting\n");
       exit(QPB_PARAMETERS_ERROR);
     }
+  if(defl_k_set)
+    {
+      error("Deflation target requested while a fixed k is set, quiting\n");
+      exit(QPB_PARAMETERS_ERROR);
+    }
   defl_target_set    = 1;
   defl_lambda_target = lambda_target;
   defl_k_max         = k_max;
@@ -527,12 +524,37 @@ qpb_overlap_Zolotarev_disable_deflation(void)
       error("%s: must be called before qpb_overlap_Zolotarev_init()\n", __func__);
       exit(QPB_PARAMETERS_ERROR);
     }
-  if(defl_target_set)
+  if(defl_target_set || defl_k_set)
     {
-      error("Deflation switched off while a deflation target is set, quiting\n");
+      error("Deflation switched off while a deflation target or k is set, "
+            "quiting\n");
       exit(QPB_PARAMETERS_ERROR);
     }
   defl_disabled = 1;
+}
+
+
+void
+qpb_overlap_Zolotarev_set_deflation_k(int k)
+{
+  if(ov_params.initialized == QPB_OVERLAP_INITIALIZED)
+    {
+      error("%s: must be called before qpb_overlap_Zolotarev_init()\n", __func__);
+      exit(QPB_PARAMETERS_ERROR);
+    }
+  if(k < 0 || k > QPB_ZOL_DEFL_MAX_K)
+    {
+      error("Deflation k = %d out of range [0, %d], quiting\n", k, QPB_ZOL_DEFL_MAX_K);
+      exit(QPB_PARAMETERS_ERROR);
+    }
+  if(defl_target_set || defl_disabled)
+    {
+      error("Deflation k requested while a deflation target is set or "
+            "deflation is switched off, quiting\n");
+      exit(QPB_PARAMETERS_ERROR);
+    }
+  defl_k_set = 1;
+  defl_k_req = k;
 }
 
 
@@ -551,10 +573,14 @@ qpb_overlap_Zolotarev_disable_deflation(void)
  *  never lifted (all Ritz values come free from the tridiagonal).
  *
  *  With a spectral target set, k is not fixed: at each check k_cur = #{theta <
- *  lambda_eff^2} (capped at k_max), lambda_eff taken from the current theta_max
- *  estimate, and the test runs on theta_1..theta_{k_cur+1} and lambda_max.  The
- *  final k is k_cur when it passes (may be 0: then only the spectral data are
- *  produced and nothing is deflated).
+ *  lambda_target^2} (capped at k_max), and the test runs on theta_1..
+ *  theta_{k_cur+1} and lambda_max.  The final k is k_cur when it passes (may be
+ *  0: then only the spectral data are produced and nothing is deflated).  The
+ *  low Ritz values only decrease with m, so k_cur never decreases.
+ *
+ *  Without a target, k is the runtime value of qpb_overlap_Zolotarev_set_deflation_k()
+ *  if called (0 allowed: the Lanczos still runs for the spectral data), else
+ *  the compile-time QPB_DEFL_K.
  *
  *  Returns: the converged Lanczos dimension m.
  * ------------------------------------------------------------------------- */
@@ -565,10 +591,9 @@ build_deflation_subspace(qpb_double Lanczos_epsilon, int Lanczos_max_vectors,
                          qpb_double *theta_max_out)
 {
   int target = defl_target_set;
-  int kcap = target ? defl_k_max : QPB_DEFL_K;   /* most modes ever kept */
-  int k    = target ? 0          : QPB_DEFL_K;   /* modes under test     */
-  if(!target && k <= 0)
-    return 0;
+  int kfix = defl_k_set ? defl_k_req : QPB_DEFL_K;
+  int kcap = target ? defl_k_max : kfix;   /* most modes ever kept */
+  int k    = target ? 0          : kfix;   /* modes under test     */
 
   /* m_max: at least k+1 Ritz values, and two steps for the convergence test;
      at most the hard memory cap.  Out of range is an error, never clamped. */
@@ -658,7 +683,7 @@ build_deflation_subspace(qpb_double Lanczos_epsilon, int Lanczos_max_vectors,
 	 undeflated one, which sets the Zolotarev lower bound) and lambda_max.
 	 theta_{k+1} is the slowest of the set, so it dominates the test.
 	 In target mode k is re-derived from the current Ritz values. */
-      if(m >= (target ? 2 : k+1))
+      if(m >= ((target || k < 1) ? 2 : k+1))   /* the tridiagonal needs m >= 2 */
 	{
 	  tridiag_eigenv(eig, alpha, beta, m);   /* ascending, values only */
 	  if(target)
@@ -908,16 +933,15 @@ build_deflation_subspace(qpb_double Lanczos_epsilon, int Lanczos_max_vectors,
 
   if(target)
     {
-      qpb_double lambda_eff = defl_effective_target(theta_max);
-      int reached = (sqrt(theta_kp1) >= lambda_eff);
+      int reached = (sqrt(theta_kp1) >= defl_lambda_target);
       print(" Deflation target: lambda_target = %e, k = %d, sqrt(theta_1) = %e, "
 	    "sqrt(theta_{k+1}) = %e, reached = %d\n",
-	    lambda_eff, k, sqrt(theta_1), sqrt(theta_kp1), reached);
+	    defl_lambda_target, k, sqrt(theta_1), sqrt(theta_kp1), reached);
       if(!reached)
 	{
 	  DEFL_WARN(" Deflation: WARNING -- lambda_target = %e NOT reached (k = %d, "
 		"k_max = %d): sqrt(theta_{k+1}) = %e\n",
-		lambda_eff, k, kcap, sqrt(theta_kp1));
+		defl_lambda_target, k, kcap, sqrt(theta_kp1));
 	}
     }
 
@@ -928,7 +952,7 @@ build_deflation_subspace(qpb_double Lanczos_epsilon, int Lanczos_max_vectors,
 void
 qpb_overlap_Zolotarev_init(void * gauge, qpb_clover_term clover, \
           int Zol_iters, qpb_double rho, \
-          qpb_double c_sw, qpb_double mass, qpb_double scaling_factor, \
+          qpb_double c_sw, qpb_double mass, \
           qpb_double ms_epsilon, qpb_double prec_ms_epsilon, int ms_max_iter, \
           qpb_double prec_epsilon, int prec_max_iter, \
           qpb_double Lanczos_epsilon, int Lanczos_max_iters, \
@@ -937,13 +961,6 @@ qpb_overlap_Zolotarev_init(void * gauge, qpb_clover_term clover, \
 {
   if(ov_params.initialized != QPB_OVERLAP_INITIALIZED)
   {
-    if(!(scaling_factor > 0.))
-    {
-      error("Scaling factor = %g must be positive, quiting\n", scaling_factor);
-      exit(QPB_PARAMETERS_ERROR);
-    }
-    defl_mu = scaling_factor;   /* only used to choose the deflation k */
-
     qpb_comm_halo_spinor_field_init();
     for(int i=0; i<OVERLAP_NUMB_TEMP_VECS; i++)
     {
@@ -1019,7 +1036,7 @@ qpb_overlap_Zolotarev_init(void * gauge, qpb_clover_term clover, \
        the interval from its Lanczos tridiagonal edges (which converge fastest),
        avoiding a second, redundant extreme-eigenvalue pass. Otherwise use the
        standalone adaptive routine. */
-    if(!defl_disabled && (QPB_DEFL_K > 0 || defl_target_set))
+    if(!defl_disabled && (QPB_DEFL_K > 0 || defl_target_set || defl_k_set))
     {
       qpb_double theta_1, theta_kp1, theta_max;
       int Lanczos_iters = build_deflation_subspace(Lanczos_epsilon,
@@ -1156,7 +1173,8 @@ qpb_overlap_Zolotarev_finalize()
     defl_built = 0;
     defl_k = 0;
   }
-  defl_target_set = 0;   /* target and switch apply to one init/finalize cycle */
+  defl_target_set = 0;   /* target, k and switch apply to one init/finalize cycle */
+  defl_k_set      = 0;
   defl_disabled   = 0;
 
   return;

@@ -15,6 +15,7 @@
 #include <qpb_mscongrad.h>
 #include <qpb_overlap_kl_pfrac.h>
 #include <math.h>
+#include <float.h>
 #include <stdlib.h>
 
 #include <gsl/gsl_vector.h>
@@ -109,15 +110,19 @@
  *
  *  Optional spectral target (qpb_overlap_kl_pfrac_set_deflation_target, called
  *  before init; overrides QPB_DEFL_K):  k is the smallest number of modes with
- *  sqrt(theta_{k+1}) >= lambda_eff, capped at k_max, where
- *      lambda_eff = min(lambda_target, mu/sqrt(theta_max)),
- *  mu is the outer-level scaling_factor passed to init and theta_max the largest
- *  Ritz value of X^2 from the build's own Lanczos.
- *  The diagonal KL error r(y), y = |X|/sqrt(mu), obeys r(1/y) = 1/r(y).  At
- *  theta_{k+1} = mu^2/theta_max the lower edge of the undeflated spectrum is as
- *  accurate as the upper edge, so deflating further cannot improve the worst
- *  case: that is the second bound.  Below it, the decay of the error is set by
- *  the lowest UNdeflated eigenvalue.
+ *  sqrt(theta_{k+1}) >= lambda_target, capped at k_max.  The diagonal KL error
+ *  sits at the low end of the spectrum, so the decay of the sign-function error
+ *  is set by the lowest UNdeflated eigenvalue; lifting every configuration to
+ *  the same lower edge gives (nearly) the same convergence across an ensemble.
+ *
+ *  Optional fixed k (qpb_overlap_kl_pfrac_set_deflation_k, called before init;
+ *  overrides QPB_DEFL_K):  exactly k modes are deflated; k = 0 still runs the
+ *  Lanczos, for the spectral data.
+ *
+ *  Optional optimum scaling (qpb_overlap_kl_pfrac_set_optimum_scaling, called
+ *  before init): the outer level is evaluated at s X with the minimax scaling
+ *  s_opt of max |1 - f(s z)| over z_min <= z <= z_max, z_min = sqrt(theta_{k+1}),
+ *  z_max = sqrt(theta_max) from the deflation build (see kl_optimum_sigma).
  *
  *  Compile-time controls (override e.g. with -DQPB_DEFL_K=0 for the baseline):
  *      QPB_DEFL_K     : number of low modes carried in V (0 disables deflation),
@@ -181,11 +186,17 @@ static int              defl_built = 0;      /* has V been built for this config
    Unset => k is the compile-time QPB_DEFL_K, exactly as before. */
 static int              defl_target_set    = 0;
 static qpb_double       defl_lambda_target = 0.;  /* in |X| units */
-static qpb_double       defl_mu            = 1.;  /* outer scaling_factor */
 static int              defl_k_max         = 0;   /* cap on k     */
+
+/* Optional runtime k (qpb_overlap_kl_pfrac_set_deflation_k); overrides QPB_DEFL_K. */
+static int              defl_k_set         = 0;
+static int              defl_k_req         = 0;
 
 /* Deflation switched off entirely (qpb_overlap_kl_pfrac_disable_deflation). */
 static int              defl_disabled      = 0;
+
+/* Optimum outer scaling (qpb_overlap_kl_pfrac_set_optimum_scaling). */
+static int              opt_scaling        = 0;
 
 /* Low-mode start of the L1 (preconditioner) BiCGStab
    (qpb_overlap_kl_pfrac_set_lowmode_start).  With W = D_p U orthonormalized
@@ -280,23 +291,13 @@ tridiag_eigenv(qpb_double *eig, qpb_double *a, qpb_double *b, int n)
 }
 
 
-/* Effective |X| target: min(lambda_target, mu/sqrt(theta_max)). */
-INLINE qpb_double
-defl_effective_target(qpb_double theta_max)
-{
-  qpb_double mu_bound = defl_mu/sqrt(theta_max);
-  return (mu_bound < defl_lambda_target) ? mu_bound : defl_lambda_target;
-}
-
-
 /* Target-mode k for the current Ritz values eig[0..m-1] (ascending): the
-   number with theta < lambda_eff^2, capped at k_max and at m-1 (theta_{k+1}
-   must exist).  eig[m-1] is the current estimate of theta_max. */
+   number with theta < lambda_target^2, capped at k_max and at m-1 (theta_{k+1}
+   must exist). */
 INLINE int
 defl_k_for_target(qpb_double *eig, int m)
 {
-  qpb_double lambda_eff = defl_effective_target(eig[m-1]);
-  qpb_double t2 = lambda_eff*lambda_eff;
+  qpb_double t2 = defl_lambda_target*defl_lambda_target;
   int k = 0;
   while(k < m && eig[k] < t2)
     k++;
@@ -331,6 +332,11 @@ qpb_overlap_kl_pfrac_set_deflation_target(qpb_double lambda_target, int k_max)
       error("Deflation target requested while deflation is switched off, quiting\n");
       exit(QPB_PARAMETERS_ERROR);
     }
+  if(defl_k_set)
+    {
+      error("Deflation target requested while a fixed k is set, quiting\n");
+      exit(QPB_PARAMETERS_ERROR);
+    }
   defl_target_set    = 1;
   defl_lambda_target = lambda_target;
   defl_k_max         = k_max;
@@ -345,12 +351,78 @@ qpb_overlap_kl_pfrac_disable_deflation(void)
       error("%s: must be called before qpb_overlap_kl_pfrac_init()\n", __func__);
       exit(QPB_PARAMETERS_ERROR);
     }
-  if(defl_target_set)
+  if(defl_target_set || defl_k_set)
     {
-      error("Deflation switched off while a deflation target is set, quiting\n");
+      error("Deflation switched off while a deflation target or k is set, "
+            "quiting\n");
       exit(QPB_PARAMETERS_ERROR);
     }
   defl_disabled = 1;
+}
+
+
+void
+qpb_overlap_kl_pfrac_set_optimum_scaling(void)
+{
+  if(ov_params.initialized == QPB_OVERLAP_INITIALIZED)
+    {
+      error("%s: must be called before qpb_overlap_kl_pfrac_init()\n", __func__);
+      exit(QPB_PARAMETERS_ERROR);
+    }
+  opt_scaling = 1;
+}
+
+
+/* Minimax scaling of the diagonal KL rational f(z) = tanh(p artanh z),
+   p = 2n+1 (odd), over z_min <= z <= z_max, kappa = z_max/z_min > 1.
+   s_opt = sigma_opt/sqrt(z_min z_max), where sigma_opt in (1/sqrt(kappa), 1) is the
+   unique root of
+       exp(2p beta) - exp(2p alpha) = 2,
+       alpha = artanh(sigma/sqrt(kappa)),  beta = arcoth(sigma sqrt(kappa)),
+   i.e. equal errors |1 - f| at both ends (overshoot at the top, undershoot at
+   the bottom).  The left side decreases with sigma; bisection on log(sigma) in
+   the overflow-free form  2p(beta - alpha) > log1p(2 exp(-2p alpha))  <=>
+   sigma < sigma_opt. */
+static qpb_double
+kl_optimum_sigma(int p, qpb_double kappa)
+{
+  qpb_double sk = sqrt(kappa);
+  qpb_double lo = 1.0/sk, hi = 1.0;
+  for(int it=0; it<200 && hi-lo > 4.0*DBL_EPSILON*hi; it++)
+    {
+      qpb_double sigma = sqrt(lo*hi);
+      qpb_double alpha = atanh(sigma/sk);
+      qpb_double beta  = atanh(1.0/(sigma*sk));          /* arcoth */
+      if(2.0*p*(beta-alpha) > log1p(2.0*exp(-2.0*p*alpha)))
+        lo = sigma;
+      else
+        hi = sigma;
+    }
+  return sqrt(lo*hi);
+}
+
+
+void
+qpb_overlap_kl_pfrac_set_deflation_k(int k)
+{
+  if(ov_params.initialized == QPB_OVERLAP_INITIALIZED)
+    {
+      error("%s: must be called before qpb_overlap_kl_pfrac_init()\n", __func__);
+      exit(QPB_PARAMETERS_ERROR);
+    }
+  if(k < 0 || k > QPB_KL_DEFL_MAX_K)
+    {
+      error("Deflation k = %d out of range [0, %d], quiting\n", k, QPB_KL_DEFL_MAX_K);
+      exit(QPB_PARAMETERS_ERROR);
+    }
+  if(defl_target_set || defl_disabled)
+    {
+      error("Deflation k requested while a deflation target is set or "
+            "deflation is switched off, quiting\n");
+      exit(QPB_PARAMETERS_ERROR);
+    }
+  defl_k_set = 1;
+  defl_k_req = k;
 }
 
 
@@ -401,21 +473,25 @@ qpb_overlap_kl_pfrac_set_lowmode_start(int k, qpb_double Lanczos_epsilon,
  *  Zolotarev there is no spectral interval to shrink, so nothing consumes it.
  *
  *  With a spectral target set, k is not fixed: at each check k_cur = #{theta <
- *  lambda_eff^2} (capped at k_max), lambda_eff taken from the current theta_max
- *  estimate, and the test runs on theta_1..theta_{k_cur+1} and lambda_max.  The
- *  final k is k_cur when it passes (may be 0: then only the spectral data are
- *  reported and nothing is deflated).
+ *  lambda_target^2} (capped at k_max), and the test runs on theta_1..
+ *  theta_{k_cur+1} and lambda_max.  The final k is k_cur when it passes (may be
+ *  0: then only the spectral data are reported and nothing is deflated).  The
+ *  low Ritz values only decrease with m, so k_cur never decreases.
+ *
+ *  Without a target, k is the runtime value of qpb_overlap_kl_pfrac_set_deflation_k()
+ *  if called (0 allowed: the Lanczos still runs for the spectral data), else
+ *  the compile-time QPB_DEFL_K.
  *
  *  Returns: the converged Lanczos dimension m.
  * ------------------------------------------------------------------------- */
 static int
-build_deflation_subspace(qpb_double Lanczos_epsilon, int Lanczos_max_vectors)
+build_deflation_subspace(qpb_double Lanczos_epsilon, int Lanczos_max_vectors,
+                         qpb_double *theta_kp1_out, qpb_double *theta_max_out)
 {
   int target = defl_target_set;
-  int kcap = target ? defl_k_max : QPB_DEFL_K;   /* most modes ever kept */
-  int k    = target ? 0          : QPB_DEFL_K;   /* modes under test     */
-  if(!target && k <= 0)
-    return 0;
+  int kfix = defl_k_set ? defl_k_req : QPB_DEFL_K;
+  int kcap = target ? defl_k_max : kfix;   /* most modes ever kept */
+  int k    = target ? 0          : kfix;   /* modes under test     */
 
   /* m_max: at least k+1 Ritz values, and two steps for the convergence test;
      at most the hard memory cap.  Out of range is an error, never clamped. */
@@ -505,7 +581,7 @@ build_deflation_subspace(qpb_double Lanczos_epsilon, int Lanczos_max_vectors)
 	 undeflated one) and lambda_max.  theta_{k+1} is the slowest of the
 	 set, so it dominates the test.  In target mode k is re-derived from
 	 the current Ritz values at every check. */
-      if(m >= (target ? 2 : k+1))
+      if(m >= ((target || k < 1) ? 2 : k+1))   /* the tridiagonal needs m >= 2 */
 	{
 	  tridiag_eigenv(eig, alpha, beta, m);   /* ascending, values only */
 	  if(target)
@@ -597,6 +673,8 @@ build_deflation_subspace(qpb_double Lanczos_epsilon, int Lanczos_max_vectors)
   qpb_double theta_k   = (k > 0) ? gsl_vector_get(eval, k-1) : 0.;
   qpb_double theta_kp1 = gsl_vector_get(eval, k);
   qpb_double theta_max = gsl_vector_get(eval, m-1);
+  if(theta_kp1_out) *theta_kp1_out = theta_kp1;
+  if(theta_max_out) *theta_max_out = theta_max;
 
   if(k > 0)
     {
@@ -756,16 +834,15 @@ build_deflation_subspace(qpb_double Lanczos_epsilon, int Lanczos_max_vectors)
 
   if(target)
     {
-      qpb_double lambda_eff = defl_effective_target(theta_max);
-      int reached = (sqrt(theta_kp1) >= lambda_eff);
+      int reached = (sqrt(theta_kp1) >= defl_lambda_target);
       print(" Deflation target: lambda_target = %e, k = %d, sqrt(theta_1) = %e, "
 	    "sqrt(theta_{k+1}) = %e, reached = %d\n",
-	    lambda_eff, k, sqrt(theta_1), sqrt(theta_kp1), reached);
+	    defl_lambda_target, k, sqrt(theta_1), sqrt(theta_kp1), reached);
       if(!reached)
 	{
 	  DEFL_WARN(" Deflation: WARNING -- lambda_target = %e NOT reached (k = %d, "
 		"k_max = %d): sqrt(theta_{k+1}) = %e\n",
-		lambda_eff, k, kcap, sqrt(theta_kp1));
+		defl_lambda_target, k, kcap, sqrt(theta_kp1));
 	}
     }
 
@@ -791,7 +868,6 @@ qpb_overlap_kl_pfrac_init(void * gauge, qpb_clover_term clover,
             "be positive, quiting\n", scaling_factor, prec_scaling_factor);
       exit(QPB_PARAMETERS_ERROR);
     }
-  defl_mu = scaling_factor;   /* the deflation rule follows the outer level */
 
   qpb_comm_halo_spinor_field_init();
   for(int i=0; i<OVERLAP_NUMB_TEMP_VECS; i++) {
@@ -878,6 +954,49 @@ qpb_overlap_kl_pfrac_init(void * gauge, qpb_clover_term clover,
   prec2_solver_max_iter = prec_solver_max_iter - PREC2_MAX_ITER_OFFSET;
   prec2_solver_epsilon  = PREC2_EPSILON_FACTOR * prec_solver_epsilon;
 
+  /* ------------------- sign-function deflation subspace ------------------ *
+     Build V (lowest k eigenvectors of X^2) and sign(V^dag X V) once, here.
+     Reused by apply_gamma5_sign() at every level (they share X).  Disabled at
+     compile time with -DQPB_DEFL_K=0, which reproduces the plain path, unless
+     a spectral target, a runtime k or the optimum scaling was set.
+     qpb_overlap_kl_pfrac_disable_deflation() skips the build in every case.
+     The Lanczos dimension is chosen by the convergence test, not prescribed.
+     It runs before the tables are built: the optimum scaling needs its
+     spectral data. */
+  if(opt_scaling && defl_disabled)
+  {
+    error("Optimum scaling needs the deflation Lanczos (use Deflation k = 0 "
+          "instead of Deflation = off), quiting\n");
+    exit(QPB_PARAMETERS_ERROR);
+  }
+  qpb_double theta_kp1 = 0., theta_max = 0.;
+  if(!defl_disabled
+     && (QPB_DEFL_K > 0 || defl_target_set || defl_k_set || opt_scaling))
+  {
+    int Lanczos_iters = build_deflation_subspace(Lanczos_epsilon,
+                                                 Lanczos_max_vectors,
+                                                 &theta_kp1, &theta_max);
+    print(" Total number of Lanczos algorithm iterations = %d\n",
+          Lanczos_iters);
+  }
+
+  /* Optimum outer scaling from the undeflated spectrum [theta_{k+1},
+     theta_max]:  s_opt = sigma_opt/sqrt(z_min z_max), and the tables evaluate
+     f(X/sqrt(mu)), so mu = 1/s_opt^2 = sqrt(theta_{k+1} theta_max)/sigma_opt^2. */
+  if(opt_scaling)
+  {
+    if(!(theta_kp1 > 0.) || !(theta_max > theta_kp1))
+    {
+      error("Optimum scaling: need 0 < theta_{k+1} < theta_max, got %e, %e, "
+            "quiting\n", theta_kp1, theta_max);
+      exit(QPB_PARAMETERS_ERROR);
+    }
+    qpb_double sigma = kl_optimum_sigma(2*kl_iters + 1,
+                                        sqrt(theta_max/theta_kp1));
+    scaling_factor = sqrt(theta_kp1*theta_max)/(sigma*sigma);
+    print(" Optimum scaling: Mu = %.16e\n", scaling_factor);
+  }
+
   /* Populate partial-fraction tables per level. Skip LEVEL_PREC when its
      order is 0 — the kernel path doesn't use shifts/numerators. */
   for(int lvl = 0; lvl < LEVEL_COUNT; lvl++) {
@@ -914,21 +1033,6 @@ qpb_overlap_kl_pfrac_init(void * gauge, qpb_clover_term clover,
                     && (prec_max_iter > 0)
                     && (kl_order[LEVEL_PREC2] >= 0)
                     && (prec2_solver_max_iter > 1);
-
-  /* ------------------- sign-function deflation subspace ------------------ *
-     Build V (lowest k eigenvectors of X^2) and sign(V^dag X V) once, here.
-     Reused by apply_gamma5_sign() at every level (they share X).  Disabled at
-     compile time with -DQPB_DEFL_K=0, which reproduces the plain path, unless
-     a spectral target was set (then k comes from the target instead).
-     qpb_overlap_kl_pfrac_disable_deflation() skips the build in every case.
-     The Lanczos dimension is chosen by the convergence test, not prescribed. */
-  if(!defl_disabled && (QPB_DEFL_K > 0 || defl_target_set))
-  {
-    int Lanczos_iters = build_deflation_subspace(Lanczos_epsilon,
-                                                 Lanczos_max_vectors);
-    print(" Total number of Lanczos algorithm iterations = %d\n",
-          Lanczos_iters);
-  }
 
   /* MSCG workspace sized for the larger of the KL orders. */
   qpb_mscongrad_init(kl_order[LEVEL_OUTER]);
@@ -979,8 +1083,10 @@ qpb_overlap_kl_pfrac_finalize(void)
     defl_built = 0;
     defl_k = 0;
   }
-  defl_target_set = 0;   /* target and switch apply to one init/finalize cycle */
+  defl_target_set = 0;   /* target, k and switch apply to one init/finalize cycle */
+  defl_k_set      = 0;
   defl_disabled   = 0;
+  opt_scaling     = 0;
 
   /* low-mode start: one end-of-run summary, then release */
   if(lm_k > 0 && lm_calls > 0)

@@ -261,13 +261,6 @@ main(int argc, char *argv[])
       timebc = 1;
     }
 
-  qpb_double scaling_factor;
-  if(sscanf(qpb_parse("Scaling factor"), "%lf", &scaling_factor)!=1)
-  {
-    error("error parsing for %s\n", "Mu");
-    exit(QPB_PARSER_ERROR);
-  }
-
   qpb_double Lanczos_epsilon;
   if(sscanf(qpb_parse("Lanczos epsilon"), "%lf", &Lanczos_epsilon)!=1)
     {
@@ -314,10 +307,9 @@ main(int argc, char *argv[])
     }
 
   /* Optional: choose the deflation k from a spectral target instead of the
-     compile-time QPB_DEFL_K -- the smallest k with sqrt(theta_{k+1}) >=
-     min(target, mu/sqrt(theta_max)) (|X| units, mu = Scaling factor), capped at
-     k_max; the Zolotarev interval then starts at theta_{k+1}.  mu affects only
-     this choice of k.  Both keys absent => compile-time k. */
+     compile-time QPB_DEFL_K -- the smallest k with sqrt(theta_{k+1}) >= target
+     (|X| units), capped at k_max; the Zolotarev interval then starts at
+     theta_{k+1}.  Both keys absent => behaviour unchanged. */
   int defl_target_on = 0;
   qpb_double defl_lambda_target = 0.1;
   int defl_k_max = 64;
@@ -339,6 +331,20 @@ main(int argc, char *argv[])
 	{
 	  error("error parsing for %s\n",
 		"Deflation k max");
+	  exit(QPB_PARSER_ERROR);
+	}
+    }
+  /* Optional: "Deflation k = K" deflates exactly K low modes of X^2
+     (0 <= K <= QPB_ZOL_DEFL_MAX_K; K = 0 still runs the Lanczos), overriding the
+     compile-time QPB_DEFL_K.  Contradicts the target keys and "Deflation = off". */
+  int defl_k_on = 0;
+  int defl_k = 0;
+  if((opt_value = qpb_parse_optional("Deflation k")) != NULL)
+    {
+      defl_k_on = 1;
+      if(sscanf(opt_value, "%d", &defl_k)!=1)
+	{
+	  error("error parsing for %s\n", "Deflation k");
 	  exit(QPB_PARSER_ERROR);
 	}
     }
@@ -370,6 +376,23 @@ main(int argc, char *argv[])
       error("Deflation = off contradicts the Deflation lambda target / "
 	    "Deflation k max keys, quiting\n");
       exit(QPB_PARAMETERS_ERROR);
+    }
+  if(defl_k_on && (defl_off || defl_target_on))
+    {
+      error("Deflation k contradicts Deflation = off and the Deflation lambda "
+	    "target / Deflation k max keys, quiting\n");
+      exit(QPB_PARAMETERS_ERROR);
+    }
+  if(defl_k_on)
+    {
+      /* validates k against its hard maximum; stops on error */
+      qpb_overlap_Zolotarev_set_deflation_k(defl_k);
+      if(Lanczos_max_vectors < defl_k+1)
+	{
+	  error("Lanczos max vectors = %d must be at least Deflation k + 1"
+		" = %d, quiting\n", Lanczos_max_vectors, defl_k+1);
+	  exit(QPB_PARAMETERS_ERROR);
+	}
     }
   if(defl_off)
     qpb_overlap_Zolotarev_disable_deflation();
@@ -448,13 +471,16 @@ main(int argc, char *argv[])
       break;
     }
   print(" Zolotarev order = %d\n", Zol_order);
-  print(" Mu = %.3f\n", scaling_factor);
   print(" Lanczos epsilon = %e\n", Lanczos_epsilon);
   print(" Max Lanczos iters = %d\n", Lanczos_max_iters);
   print(" Lanczos max vectors = %d\n", Lanczos_max_vectors);
   if(defl_off)
     {
       print(" Deflation = off\n");
+    }
+  if(defl_k_on)
+    {
+      print(" Deflation k = %d\n", defl_k);
     }
   if(defl_target_on)
     {
@@ -561,7 +587,7 @@ main(int argc, char *argv[])
      (prec_max_iter = 0) and its tolerances are inert. */
   qpb_double t = qpb_stop_watch(0);
   qpb_overlap_Zolotarev_init(solver_arg_links, clover_term, Zol_order, \
-                          rho, c_sw, mass, scaling_factor, \
+                          rho, c_sw, mass, \
                           epsilon, epsilon, max_iters, \
                           epsilon, 0, \
                           Lanczos_epsilon, Lanczos_max_iters, \

@@ -11,9 +11,9 @@
 #define QPB_KL_DEFL_MAX_LAMBDA   0.5  /* lambda_target of the target (|X|)  */
 #define QPB_KL_LM_MAX_K           64  /* modes of the L1 low-mode start     */
 
-/* scaling_factor (mu > 0) rescales the outer sign function and enters the
-   deflation target rule; prec_scaling_factor (> 0) rescales only the
-   preconditioner levels. */
+/* scaling_factor (mu > 0) rescales the outer sign function, sign(X/sqrt(mu)),
+   unless the optimum scaling is set (then it is ignored); prec_scaling_factor
+   (> 0) rescales only the preconditioner levels. */
 void qpb_overlap_kl_pfrac_init(void *, qpb_clover_term, enum qpb_kl_classes,
      int /*kl_iters*/, qpb_double /*rho*/, qpb_double /*c_sw*/,
      qpb_double /*mass*/, qpb_double /*scaling_factor*/,
@@ -24,9 +24,8 @@ void qpb_overlap_kl_pfrac_init(void *, qpb_clover_term, enum qpb_kl_classes,
 void qpb_overlap_kl_pfrac_finalize();
 
 /* Optional: call before init to choose k from the spectrum instead of the
-   compile-time QPB_DEFL_K: smallest k with sqrt(theta_{k+1}) >=
-   min(lambda_target, scaling_factor/sqrt(theta_max)), capped at k_max;
-   lambda_target in |X| units.  Needs
+   compile-time QPB_DEFL_K (smallest k with sqrt(theta_{k+1}) >= lambda_target,
+   capped at k_max; lambda_target in |X| units).  Needs
    0 <= lambda_target <= QPB_KL_DEFL_MAX_LAMBDA, 0 <= k_max <= QPB_KL_DEFL_MAX_K. */
 void qpb_overlap_kl_pfrac_set_deflation_target(qpb_double /*lambda_target*/,
                                                int /*k_max*/);
@@ -36,6 +35,21 @@ void qpb_overlap_kl_pfrac_set_deflation_target(qpb_double /*lambda_target*/,
    Cannot be combined with a deflation target.  Lasts for one init/finalize
    cycle. */
 void qpb_overlap_kl_pfrac_disable_deflation(void);
+
+/* Optional: call before init to deflate exactly k modes instead of the
+   compile-time QPB_DEFL_K.  0 <= k <= QPB_KL_DEFL_MAX_K; k = 0 still runs the
+   Lanczos.  Cannot be combined with a deflation target or the off switch.
+   Lasts for one init/finalize cycle. */
+void qpb_overlap_kl_pfrac_set_deflation_k(int /*k*/);
+
+/* Optional: call before init to replace the outer scaling_factor by the
+   minimax optimum for the undeflated spectrum: with z_min = sqrt(theta_{k+1}),
+   z_max = sqrt(theta_max) from the deflation Lanczos (always run; not with the
+   off switch), mu = sqrt(theta_{k+1} theta_max)/sigma_opt^2, sigma_opt the root of
+   exp(2p arcoth(sigma sqrt(kappa))) - exp(2p artanh(sigma/sqrt(kappa))) = 2,
+   p = 2 kl_iters + 1, kappa = z_max/z_min.  The preconditioner levels keep
+   prec_scaling_factor.  Lasts for one init/finalize cycle. */
+void qpb_overlap_kl_pfrac_set_optimum_scaling(void);
 
 /* Optional: call before init to start every L1 (preconditioner) BiCGStab
    from the minimal-residual guess over the k lowest modes of D_p^dag D_p,

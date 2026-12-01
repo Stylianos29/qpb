@@ -1085,10 +1085,8 @@ main(int argc, char *argv[])
 
   qpb_double t = qpb_stop_watch(0);
 
-  /* The scaling factor only enters the deflation target rule, which this
-     program does not use: pass 1. */
   qpb_overlap_Zolotarev_init(solver_arg_links, clover_term, Zol_order, \
-                  rho, c_sw, mass, 1.0, \
+                  rho, c_sw, mass, \
                   ms_epsilon, prec_ms_epsilon, ms_max_iters, \
                   prec_epsilon, prec_max_iter, \
                   Lanczos_epsilon, Lanczos_max_iters, \
