@@ -743,6 +743,37 @@ main(int argc, char *argv[])
 	  exit(QPB_PARSER_ERROR);
 	}
     }
+  /* Optional: "Deflation k = K" deflates exactly K low modes of X^2 in the
+     sign function (K = 0 still runs the Lanczos, for the spectral data); no
+     key keeps the compile-time QPB_DEFL_K.  Contradicts "Deflation = off". */
+  int defl_k_on = 0;
+  int defl_k = 0;
+  char *defl_k_value = qpb_parse_optional("Deflation k");
+  if(defl_k_value != NULL)
+    {
+      defl_k_on = 1;
+      if(sscanf(defl_k_value, "%d", &defl_k)!=1)
+	{
+	  error("error parsing for %s\n", "Deflation k");
+	  exit(QPB_PARSER_ERROR);
+	}
+    }
+  if(defl_k_on && defl_off)
+    {
+      error("Deflation k contradicts Deflation = off, quiting\n");
+      exit(QPB_PARAMETERS_ERROR);
+    }
+  if(defl_k_on)
+    {
+      /* validates k against its hard maximum; stops on error */
+      qpb_overlap_kl_pfrac_set_deflation_k(defl_k);
+      if(Lanczos_max_vectors < defl_k+1)
+	{
+	  error("Lanczos max vectors = %d must be at least Deflation k + 1"
+		" = %d, quiting\n", Lanczos_max_vectors, defl_k+1);
+	  exit(QPB_PARAMETERS_ERROR);
+	}
+    }
   if(defl_off)
     qpb_overlap_kl_pfrac_disable_deflation();
 
@@ -931,6 +962,10 @@ main(int argc, char *argv[])
   if(defl_off)
     {
       print(" Deflation = off\n");
+    }
+  if(defl_k_on)
+    {
+      print(" Deflation k = %d\n", defl_k);
     }
   if(use_preconditioning) {
     print(" Preconditioning = yes\n");
