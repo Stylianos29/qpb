@@ -261,13 +261,6 @@ main(int argc, char *argv[])
       timebc = 1;
     }
 
-  qpb_double scaling_factor;
-  if(sscanf(qpb_parse("Scaling factor"), "%lf", &scaling_factor)!=1)
-  {
-    error("error parsing for %s\n", "Mu");
-    exit(QPB_PARSER_ERROR);
-  }
-
   qpb_double Lanczos_epsilon;
   if(sscanf(qpb_parse("Lanczos epsilon"), "%lf", &Lanczos_epsilon)!=1)
     {
@@ -281,6 +274,27 @@ main(int argc, char *argv[])
     {
       error("error parsing for %s\n",
 	    "Lanczos max iters");
+      exit(QPB_PARSER_ERROR);
+    }
+
+  /* "Lanczos max iters" caps the extreme-eigenvalue Lanczos (k = 0); the
+     deflation Lanczos (k > 0) is capped by "Lanczos max vectors" (every
+     Lanczos vector is kept). */
+  int Lanczos_max_vectors;
+  if(sscanf(qpb_parse("Lanczos max vectors"), "%d", &Lanczos_max_vectors)!=1)
+    {
+      error("error parsing for %s\n",
+	    "Lanczos max vectors");
+      exit(QPB_PARSER_ERROR);
+    }
+
+  /* Number of low modes of X^2 deflated in the sign function
+     (0 => no deflation); the library checks its range. */
+  int defl_k;
+  if(sscanf(qpb_parse("Deflation k"), "%d", &defl_k)!=1)
+    {
+      error("error parsing for %s\n",
+	    "Deflation k");
       exit(QPB_PARSER_ERROR);
     }
 
@@ -361,9 +375,10 @@ main(int argc, char *argv[])
       break;
     }
   print(" Zolotarev order = %d\n", Zol_order);
-  print(" Mu = %.3f\n", scaling_factor);
   print(" Lanczos epsilon = %e\n", Lanczos_epsilon);
   print(" Max Lanczos iters = %d\n", Lanczos_max_iters);
+  print(" Lanczos max vectors = %d\n", Lanczos_max_vectors);
+  print(" Deflation k = %d\n", defl_k);
   print(" Min eigenvalue squared modification = %f\n", delta_min);
   print(" Max eigenvalue squared modification = %f\n", delta_max);
 
@@ -460,8 +475,11 @@ main(int argc, char *argv[])
   
   qpb_double t = qpb_stop_watch(0);
   qpb_overlap_Zolotarev_init(solver_arg_links, clover_term, Zol_order, \
-                          rho, c_sw, mass, scaling_factor, epsilon, max_iters, \
-                          Lanczos_epsilon, Lanczos_max_iters, delta_max, delta_min);
+                          rho, c_sw, mass, \
+                          epsilon, epsilon, max_iters, \
+                          epsilon, 0, \
+                          defl_k, Lanczos_epsilon, Lanczos_max_iters, \
+                          Lanczos_max_vectors, delta_max, delta_min);
   qpb_double t_overhead = qpb_stop_watch(t);
   print(" Total overhead time: %f sec\n", t_overhead);
 

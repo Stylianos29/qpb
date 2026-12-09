@@ -101,30 +101,28 @@
  *  every sign evaluation of ALL levels (outer, L1 prec, L2 prec), since they
  *  depend only on X.
  *
- *  When deflation is on (QPB_DEFL_K > 0) the build's Lanczos tridiagonal also
- *  supplies the extreme eigenvalues of X^2 for the Zolotarev interval, so the
- *  separate qpb_extreme_eigenvalues_of_X_squared() pass is skipped entirely.
+ *  When deflation is on (k > 0) the build's Lanczos tridiagonal also supplies
+ *  the extreme eigenvalues of X^2 for the Zolotarev interval, so the separate
+ *  qpb_extreme_eigenvalues_of_X_squared() pass is skipped entirely.  With
+ *  k = 0 only that cheaper pass runs (capped by Lanczos_max_iters).
  *
- *  Compile-time controls (override e.g. with -DQPB_DEFL_K=0 for the baseline):
- *      QPB_DEFL_K : number of low modes carried in V (0 disables deflation).
- *      QPB_DEFL_M : Lanczos search dimension used to build V (>= K).
- *      QPB_DEFL_SHRINK_INTERVAL : placeholder ONLY (default 0). Reserved for a
- *          future option to use [theta_k, lambda_max^2] as the Zolotarev
- *          interval once the low modes are handled exactly. It is intentionally
- *          NOT wired to anything yet: the interval is unchanged.
+ *  Runtime controls (from the input file, via qpb_overlap_Zolotarev_init):
+ *      defl_k              : number of low modes carried in V,
+ *                            0..QPB_ZOLOTAREV_DEFL_MAX_K (0 => no deflation).
+ *      Lanczos_max_vectors : cap on the deflation Lanczos dimension m (every
+ *                            Lanczos vector is kept in memory),
+ *                            k+1..QPB_ZOLOTAREV_DEFL_MAX_VECTORS.  Reaching it
+ *                            without convergence stops the program.
+ *
+ *  Compile-time control:
+ *      QPB_DEFL_SHRINK_INTERVAL : 1 (default) uses [theta_{k+1}, lambda_max^2]
+ *          as the Zolotarev interval when deflating; 0 keeps the full
+ *          [theta_1, lambda_max^2].
  * ========================================================================= */
-#ifndef QPB_DEFL_K
-#define QPB_DEFL_K 20
-#endif
-#ifndef QPB_DEFL_M_MAX
-#define QPB_DEFL_M_MAX 256   /* HARD SAFETY CAP on the Lanczos dimension --
-                                NOT the stopping criterion (that is eps_Lanczos) */
-#endif
 #ifndef QPB_DEFL_SHRINK_INTERVAL
 #define QPB_DEFL_SHRINK_INTERVAL 1  /* 1: Zolotarev range = [theta_{k+1}, lambda_max^2]
                                        0: legacy range    = [theta_1,     lambda_max^2] */
 #endif
-#define QPB_DEFL_KMAX (QPB_DEFL_K > 0 ? QPB_DEFL_K : 1)
 
 typedef qpb_complex_double cdbl;
 
@@ -171,8 +169,11 @@ static int          prec_on;                 /* resolved once at init          *
 static int          second_layer_on;         /* resolved once at init          */
 
 /* Sign-function deflation subspace (built once per configuration). */
-static qpb_spinor_field defl_V[QPB_DEFL_KMAX];                  /* low eigvecs of X^2 */
-static cdbl             defl_signW[QPB_DEFL_KMAX*QPB_DEFL_KMAX]; /* sign(V^dag X V)   */
+/* Heap-allocated with the final k once the build knows it (NULL while k = 0). */
+static qpb_spinor_field *defl_V     = NULL;  /* [k]   low eigvecs of X^2           */
+static cdbl             *defl_signW = NULL;  /* [k*k] sign(V^dag X V)              */
+static cdbl             *defl_a     = NULL;  /* [k]   apply scratch: a = V^dag x   */
+static cdbl             *defl_b     = NULL;  /* [k]   apply scratch: b = sign(W) a */
 static int              defl_k = 0;          /* usable modes (0 => disabled) */
 static int              defl_built = 0;      /* has V been built for this config? */
 
@@ -295,7 +296,7 @@ qpb_extreme_eigenvalues_of_X_squared(qpb_double *min_eigv, \
 {
   /* It calculates the extreme eigenvalues of the eigenvalue spectrum
   of H^2, H ≡ γ5*Kernel(x), with: Kernel(x) = (a*D - ρ)(x), using the Lanczos
-  algorithm.  Used only on the baseline (QPB_DEFL_K = 0) path; when deflation
+  algorithm.  Used only on the undeflated (k = 0) path; when deflation
   is on, the deflation build supplies these bounds instead. */
 
   qpb_lanczos_init();
@@ -343,7 +344,7 @@ qpb_extreme_eigenvalues_of_X_squared(qpb_double *min_eigv, \
    [ov_params.min_eigv, ov_params.max_eigv]. Called once per active level with
    order >= 1. */
 static void
-build_zolotarev_tables(overlap_level_t lvl, int order, qpb_double scaling_factor)
+build_zolotarev_tables(overlap_level_t lvl, int order)
 {
   qpb_double min_eigv = ov_params.min_eigv;
   qpb_double max_eigv = ov_params.max_eigv;
@@ -378,18 +379,6 @@ build_zolotarev_tables(overlap_level_t lvl, int order, qpb_double scaling_factor
   {
     shifts    [lvl][i] = c[2*i] * min_eigv_squared;
     numerators[lvl][i] = normalization_constant * b[i] * min_eigv;
-  }
-
-  /* Modify the numerical constants of the partial fraction expansion using the
-     scaling parameter */
-  if (scaling_factor != 1.0)
-  {
-    constant_term[lvl] *= 1/sqrt(scaling_factor);
-    for(int i=0; i<order; i++)
-    {
-      numerators[lvl][i] *= sqrt(scaling_factor);
-      shifts    [lvl][i] *= scaling_factor;
-    }
   }
 
   free(c);
@@ -441,8 +430,8 @@ X_op(qpb_spinor_field y, qpb_spinor_field x)
  *  Lanczos on A = X^2 with full re-orthogonalization, iterating until the
  *  k+1 lowest Ritz values AND lambda_max are converged to Lanczos_epsilon --
  *  the SAME criterion used by qpb_extreme_eigenvalues_of_X_squared(). The
- *  Lanczos dimension m is therefore an outcome, not an input; QPB_DEFL_M_MAX
- *  is only a memory safety net.
+ *  Lanczos dimension m is therefore an outcome, not an input;
+ *  Lanczos_max_vectors is only a safety net.
  *
  *  The k lowest Ritz vectors are lifted and orthonormalized into V; W = V^dag X V
  *  and sign(W) = Q sign(Theta) Q^dag follow. theta_{k+1} -- the smallest
@@ -454,17 +443,15 @@ X_op(qpb_spinor_field y, qpb_spinor_field x)
  *  Returns: the converged Lanczos dimension m.
  * ------------------------------------------------------------------------- */
 static int
-build_deflation_subspace(qpb_double Lanczos_epsilon,
+build_deflation_subspace(int k, qpb_double Lanczos_epsilon,
+                         int Lanczos_max_vectors,
                          qpb_double *theta_1_out,
                          qpb_double *theta_kp1_out,
                          qpb_double *theta_max_out)
 {
-  int k = QPB_DEFL_K;
-  int mmax = QPB_DEFL_M_MAX;
   if(k <= 0)
     return 0;
-  if(mmax < k+1)
-    mmax = k+1;                 /* need at least k+1 Ritz values */
+  int mmax = Lanczos_max_vectors;  /* range-checked at init: k+1..MAX_VECTORS */
 
   print(" Deflation: building %d low modes of X^2 via Lanczos "
         "(eps = %e, m_max = %d)...\n", k, Lanczos_epsilon, mmax);
@@ -595,10 +582,13 @@ build_deflation_subspace(qpb_double Lanczos_epsilon,
     }
 
   if(!converged)
-    error(" Deflation: WARNING -- Lanczos hit m_max = %d without reaching "
-	  "eps = %e; retained modes and theta_%d may be under-converged "
-	  "(unsafe if the shrunk Zolotarev interval is in use)\n",
-	  mmax, Lanczos_epsilon, k+1);
+    {
+      /* An under-converged V breaks the hermiticity of the deflated sign
+	 function (and theta_{k+1} sets the Zolotarev interval), so stop. */
+      error(" Deflation: Lanczos reached Lanczos max vectors = %d without "
+	    "reaching eps = %e, quiting\n", mmax, Lanczos_epsilon);
+      exit(QPB_PARAMETERS_ERROR);
+    }
 
   /* ---- full eigendecomposition at the converged dimension, for lifting ---- */
   gsl_matrix *T = gsl_matrix_calloc(m, m);
@@ -626,6 +616,11 @@ build_deflation_subspace(qpb_double Lanczos_epsilon,
   if(theta_1_out)   *theta_1_out   = theta_1;
   if(theta_kp1_out) *theta_kp1_out = theta_kp1;
   if(theta_max_out) *theta_max_out = theta_max;
+
+  defl_V     = qpb_alloc(sizeof(qpb_spinor_field)*k);
+  defl_signW = qpb_alloc(sizeof(cdbl)*k*k);
+  defl_a     = qpb_alloc(sizeof(cdbl)*k);
+  defl_b     = qpb_alloc(sizeof(cdbl)*k);
 
   /* lift the k lowest Ritz vectors:  V_c = sum_i evec[i][c] v_i */
   for(int c=0; c<k; c++)
@@ -772,14 +767,31 @@ build_deflation_subspace(qpb_double Lanczos_epsilon,
 void
 qpb_overlap_Zolotarev_init(void * gauge, qpb_clover_term clover, \
           int Zol_iters, qpb_double rho, \
-          qpb_double c_sw, qpb_double mass, qpb_double scaling_factor, \
+          qpb_double c_sw, qpb_double mass, \
           qpb_double ms_epsilon, qpb_double prec_ms_epsilon, int ms_max_iter, \
           qpb_double prec_epsilon, int prec_max_iter, \
-          qpb_double Lanczos_epsilon, int Lanczos_max_iters, \
+          int defl_k_in, qpb_double Lanczos_epsilon, int Lanczos_max_iters, \
+          int Lanczos_max_vectors, \
           qpb_double delta_max, qpb_double delta_min)
 {
   if(ov_params.initialized != QPB_OVERLAP_INITIALIZED)
   {
+    if(defl_k_in < 0 || defl_k_in > QPB_ZOLOTAREV_DEFL_MAX_K)
+    {
+      error("Deflation k = %d out of range [0, %d], quiting\n",
+            defl_k_in, QPB_ZOLOTAREV_DEFL_MAX_K);
+      exit(QPB_PARAMETERS_ERROR);
+    }
+    if(defl_k_in > 0 &&
+       (Lanczos_max_vectors < defl_k_in+1
+        || Lanczos_max_vectors > QPB_ZOLOTAREV_DEFL_MAX_VECTORS))
+    {
+      error("Lanczos max vectors = %d out of range [Deflation k + 1 = %d, %d], "
+            "quiting\n", Lanczos_max_vectors, defl_k_in+1,
+            QPB_ZOLOTAREV_DEFL_MAX_VECTORS);
+      exit(QPB_PARAMETERS_ERROR);
+    }
+
     qpb_comm_halo_spinor_field_init();
     for(int i=0; i<OVERLAP_NUMB_TEMP_VECS; i++)
     {
@@ -851,14 +863,15 @@ qpb_overlap_Zolotarev_init(void * gauge, qpb_clover_term clover, \
        the Zolotarev coefficient tables. They are a property of the operator,
        NOT of the Zolotarev order, so they are computed once.
 
-       When deflation is on (QPB_DEFL_K > 0), build the subspace first and take
+       When deflation is on (k > 0), build the subspace first and take
        the interval from its Lanczos tridiagonal edges (which converge fastest),
        avoiding a second, redundant extreme-eigenvalue pass. Otherwise use the
        standalone adaptive routine. */
-    if(QPB_DEFL_K > 0)
+    if(defl_k_in > 0)
     {
       qpb_double theta_1, theta_kp1, theta_max;
-      int Lanczos_iters = build_deflation_subspace(Lanczos_epsilon,
+      int Lanczos_iters = build_deflation_subspace(defl_k_in, Lanczos_epsilon,
+                                Lanczos_max_vectors,
                                 &theta_1, &theta_kp1, &theta_max);
       print(" Total number of Lanczos algorithm iterations = %d\n",
                                                               Lanczos_iters);
@@ -867,7 +880,7 @@ qpb_overlap_Zolotarev_init(void * gauge, qpb_clover_term clover, \
       /* Low modes are handled exactly by V/sign(W), so the rational only ever
          acts on P_high x and need only be accurate on [theta_{k+1}, lambda_max^2]. */
       min_eigv_squared = theta_kp1;
-      print(" Zolotarev lower bound = theta_%d (deflated range)\n", QPB_DEFL_K+1);
+      print(" Zolotarev lower bound = theta_%d (deflated range)\n", defl_k_in+1);
 #else
       min_eigv_squared = theta_1;
       print(" Zolotarev lower bound = theta_1 (legacy full range)\n");
@@ -925,15 +938,13 @@ qpb_overlap_Zolotarev_init(void * gauge, qpb_clover_term clover, \
       if(order == 0)
       {
         /* order-0 fallback: sign(X) ≈ c0 X, minimax linear on [min,max_eigv].
-           Same 'constant_term' role and scaling as the order>=1 tables (it
-           multiplies X, with zero poles). */
+           Same 'constant_term' role as the order>=1 tables (it multiplies X,
+           with zero poles). */
         shifts[lvl] = NULL; numerators[lvl] = NULL;
         constant_term[lvl] = 2.0 / (ov_params.min_eigv + ov_params.max_eigv);
-        if(scaling_factor != 1.0)
-          constant_term[lvl] *= 1.0 / sqrt(scaling_factor);
         continue;
       }
-      build_zolotarev_tables(lvl, order, scaling_factor);
+      build_zolotarev_tables(lvl, order);
     }
 
     /* L1 preconditioning is active if requested (positive tolerance AND a
@@ -986,6 +997,10 @@ qpb_overlap_Zolotarev_finalize()
   {
     for(int i=0; i<defl_k; i++)
       qpb_spinor_field_finalize(defl_V[i]);
+    free(defl_V);     defl_V     = NULL;
+    free(defl_signW); defl_signW = NULL;
+    free(defl_a);     defl_a     = NULL;
+    free(defl_b);     defl_b     = NULL;
     defl_built = 0;
     defl_k = 0;
   }
@@ -1020,7 +1035,7 @@ apply_gamma5_sign(overlap_level_t lvl, qpb_spinor_field y, qpb_spinor_field x)
     if(k > 0)
     {
       qpb_spinor_field rhs = ov_temp_vecs[26];
-      cdbl a[QPB_DEFL_KMAX];
+      cdbl *a = defl_a;
       for(int i=0; i<k; i++)
         qpb_spinor_xdoty(&a[i], defl_V[i], x);
       qpb_spinor_xeqy(rhs, x);
@@ -1030,7 +1045,7 @@ apply_gamma5_sign(overlap_level_t lvl, qpb_spinor_field y, qpb_spinor_field x)
       D_op(y, rhs);                                  /* (D-ρ) P_high x        */
       qpb_spinor_ax(y, (qpb_complex){c0, 0.}, y);    /* c0 (D-ρ) P_high x     */
 
-      cdbl b[QPB_DEFL_KMAX];
+      cdbl *b = defl_b;
       for(int i=0; i<k; i++)
       {
         cdbl s = {0., 0.};
@@ -1072,7 +1087,7 @@ apply_gamma5_sign(overlap_level_t lvl, qpb_spinor_field y, qpb_spinor_field x)
   }
 
   /* ---- (a) deflate the right-hand side:  a = V^dag x ; rhs = x - V a ---- */
-  cdbl a[QPB_DEFL_KMAX];
+  cdbl *a = defl_a;
   if(k > 0)
   {
     for(int i=0; i<k; i++)
@@ -1102,7 +1117,7 @@ apply_gamma5_sign(overlap_level_t lvl, qpb_spinor_field y, qpb_spinor_field x)
   /* ---- (c) exact low-mode part:  y += γ5 V sign(W) a ---- */
   if(k > 0)
   {
-    cdbl b[QPB_DEFL_KMAX];
+    cdbl *b = defl_b;
     for(int i=0; i<k; i++)
     {
       cdbl s = {0., 0.};
