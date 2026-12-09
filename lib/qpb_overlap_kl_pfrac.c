@@ -12,6 +12,7 @@
 #include <qpb_dslash_wrappers.h>
 #include <qpb_stop_watch.h>
 #include <qpb_kl_defs.h>
+#include <qpb_overlap_kl_pfrac.h>
 #include <qpb_mscongrad.h>
 #include <math.h>
 #include <stdlib.h>
@@ -99,20 +100,13 @@
  *  rational coefficients with no spectral interval to narrow.
  *
  *  Runtime controls (from the input file, via qpb_overlap_kl_pfrac_init):
- *      Lanczos_epsilon   : Ritz-value convergence target for the build.
- *      Lanczos_max_iters : cap on the Lanczos dimension m.
- *
- *  Compile-time controls (override e.g. with -DQPB_DEFL_K=0 for the baseline):
- *      QPB_DEFL_K     : number of low modes carried in V (0 disables deflation).
- *      QPB_DEFL_M_MAX : HARD memory safety cap on m, applied on top of
- *                       Lanczos_max_iters.  NOT the stopping criterion.
+ *      defl_k              : number of low modes carried in V, 0..QPB_KL_DEFL_MAX_K
+ *                            (0 => no Lanczos and no deflation).
+ *      Lanczos_epsilon     : Ritz-value convergence target for the build.
+ *      Lanczos_max_vectors : cap on the Lanczos dimension m (every Lanczos
+ *                            vector is kept in memory), k+1..QPB_KL_DEFL_MAX_VECTORS.
+ *                            Reaching it without convergence stops the program.
  * ========================================================================= */
-#ifndef QPB_DEFL_K
-#define QPB_DEFL_K 20
-#endif
-#ifndef QPB_DEFL_M_MAX
-#define QPB_DEFL_M_MAX 256
-#endif
 
 typedef qpb_complex_double cdbl;
 
@@ -234,8 +228,7 @@ tridiag_eigenv(qpb_double *eig, qpb_double *a, qpb_double *b, int n)
  *  Lanczos on A = X^2 with full re-orthogonalization, iterating until the k+1
  *  lowest Ritz values AND lambda_max are converged to Lanczos_epsilon -- the
  *  SAME criterion the Zolotarev module uses.  The Lanczos dimension m is an
- *  outcome, not an input; Lanczos_max_iters (further clamped by the compile-
- *  time QPB_DEFL_M_MAX) is only a safety net.
+ *  outcome, not an input; Lanczos_max_vectors is only a safety net.
  *
  *  The k lowest Ritz vectors are lifted and orthonormalized into V; W = V^dag X V
  *  and sign(W) = Q sign(Theta) Q^dag follow.  theta_{k+1} -- the smallest
@@ -246,17 +239,13 @@ tridiag_eigenv(qpb_double *eig, qpb_double *a, qpb_double *b, int n)
  *  Returns: the converged Lanczos dimension m.
  * ------------------------------------------------------------------------- */
 static int
-build_deflation_subspace(qpb_double Lanczos_epsilon, int Lanczos_max_iters)
+build_deflation_subspace(int k, qpb_double Lanczos_epsilon,
+                         int Lanczos_max_vectors)
 {
-  int k = QPB_DEFL_K;
   if(k <= 0)
     return 0;
 
-  int mmax = Lanczos_max_iters;
-  if(mmax > QPB_DEFL_M_MAX)
-    mmax = QPB_DEFL_M_MAX;      /* hard memory safety cap */
-  if(mmax < k+1)
-    mmax = k+1;                 /* need at least k+1 Ritz values */
+  int mmax = Lanczos_max_vectors;  /* range-checked at init: k+1..MAX_VECTORS */
 
   print(" Deflation: building %d low modes of X^2 via Lanczos "
         "(eps = %e, m_max = %d)...\n", k, Lanczos_epsilon, mmax);
@@ -387,9 +376,13 @@ build_deflation_subspace(qpb_double Lanczos_epsilon, int Lanczos_max_iters)
     }
 
   if(!converged)
-    error(" Deflation: WARNING -- Lanczos hit m_max = %d without reaching "
-	  "eps = %e; the retained modes may be under-converged\n",
-	  mmax, Lanczos_epsilon);
+    {
+      /* An under-converged V breaks the hermiticity of the deflated sign
+	 function, so stop instead of continuing with it. */
+      error(" Deflation: Lanczos reached Lanczos max vectors = %d without "
+	    "reaching eps = %e, quiting\n", mmax, Lanczos_epsilon);
+      exit(QPB_PARAMETERS_ERROR);
+    }
 
   /* ---- full eigendecomposition at the converged dimension, for lifting ---- */
   gsl_matrix *T = gsl_matrix_calloc(m, m);
@@ -569,12 +562,35 @@ void
 qpb_overlap_kl_pfrac_init(void * gauge, qpb_clover_term clover,
           enum qpb_kl_classes kl_class, int kl_iters, qpb_double rho,
           qpb_double c_sw, qpb_double mass, qpb_double scaling_factor,
+          qpb_double prec_scaling_factor,
           qpb_double ms_epsilon, qpb_double prec_ms_epsilon, int ms_max_iters,
           qpb_double prec_epsilon, int prec_max_iter,
-          qpb_double Lanczos_epsilon, int Lanczos_max_iters)
+          int defl_k_in, qpb_double Lanczos_epsilon, int Lanczos_max_vectors)
 {
   if(ov_params.initialized == QPB_OVERLAP_INITIALIZED)
     return;
+
+  if(!(scaling_factor > 0.) || !(prec_scaling_factor > 0.))
+    {
+      error("Scaling factor = %e and Preconditioner scaling factor = %e must "
+            "be positive, quiting\n", scaling_factor, prec_scaling_factor);
+      exit(QPB_PARAMETERS_ERROR);
+    }
+  if(defl_k_in < 0 || defl_k_in > QPB_KL_DEFL_MAX_K)
+    {
+      error("Deflation k = %d out of range [0, %d], quiting\n",
+            defl_k_in, QPB_KL_DEFL_MAX_K);
+      exit(QPB_PARAMETERS_ERROR);
+    }
+  if(defl_k_in > 0 &&
+     (Lanczos_max_vectors < defl_k_in+1
+      || Lanczos_max_vectors > QPB_KL_DEFL_MAX_VECTORS))
+    {
+      error("Lanczos max vectors = %d out of range [Deflation k + 1 = %d, %d], "
+            "quiting\n", Lanczos_max_vectors, defl_k_in+1,
+            QPB_KL_DEFL_MAX_VECTORS);
+      exit(QPB_PARAMETERS_ERROR);
+    }
 
   qpb_comm_halo_spinor_field_init();
   for(int i=0; i<OVERLAP_NUMB_TEMP_VECS; i++) {
@@ -678,16 +694,18 @@ qpb_overlap_kl_pfrac_init(void * gauge, qpb_clover_term clover,
       numerators[lvl][i] = 2 * constant_term[lvl] / powl(cos(t), 2);
     }
 
-    /* scaling_factor rescales sigma_i -> scaling_factor*sigma_i; restricted to
-    the preconditioner levels (L1, L2). LEVEL_OUTER is never scaled, so the
-    outer sign-function accuracy — and hence the final propagator — is
-    completely unaffected by this knob; only the preconditioner's internal
-    convergence rate can change. */
-    if(lvl != LEVEL_OUTER && scaling_factor != 1.0) {
-      constant_term[lvl] *= 1.0 / sqrt(scaling_factor);
+    /* A level's factor mu rescales sigma_i -> mu*sigma_i, i.e. evaluates the
+    KL rational at X/sqrt(mu).  LEVEL_OUTER (the operator that is inverted or
+    applied) takes scaling_factor; the preconditioner levels (L1, L2) take
+    prec_scaling_factor, which only changes the preconditioner's convergence
+    rate, never the outer operator.  The order-0 fallback (sign(X) ~ X) has no
+    partial fraction and is not scaled. */
+    qpb_double mu = (lvl == LEVEL_OUTER) ? scaling_factor : prec_scaling_factor;
+    if(mu != 1.0) {
+      constant_term[lvl] *= 1.0 / sqrt(mu);
       for(int i = 0; i < n; i++) {
-        numerators[lvl][i] *= sqrt(scaling_factor);
-        shifts    [lvl][i] *= scaling_factor;
+        numerators[lvl][i] *= sqrt(mu);
+        shifts    [lvl][i] *= mu;
       }
     }
   }
@@ -700,13 +718,13 @@ qpb_overlap_kl_pfrac_init(void * gauge, qpb_clover_term clover,
 
   /* ------------------- sign-function deflation subspace ------------------ *
      Build V (lowest k eigenvectors of X^2) and sign(V^dag X V) once, here.
-     Reused by apply_gamma5_sign() at every level (they share X).  Disabled at
-     compile time with -DQPB_DEFL_K=0, which reproduces the plain path.
+     Reused by apply_gamma5_sign() at every level (they share X).  k = 0 runs
+     no Lanczos and reproduces the plain path.
      The Lanczos dimension is chosen by the convergence test, not prescribed. */
-  if(QPB_DEFL_K > 0)
+  if(defl_k_in > 0)
   {
-    int Lanczos_iters = build_deflation_subspace(Lanczos_epsilon,
-                                                 Lanczos_max_iters);
+    int Lanczos_iters = build_deflation_subspace(defl_k_in, Lanczos_epsilon,
+                                                 Lanczos_max_vectors);
     print(" Total number of Lanczos algorithm iterations = %d\n",
           Lanczos_iters);
   }

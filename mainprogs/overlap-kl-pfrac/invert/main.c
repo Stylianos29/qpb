@@ -623,6 +623,26 @@ main(int argc, char *argv[])
       exit(QPB_PARSER_ERROR);
     }
 
+  /* "Lanczos max iters" is read and printed only; the deflation Lanczos is
+     capped by "Lanczos max vectors" (every Lanczos vector is kept). */
+  int Lanczos_max_vectors;
+  if(sscanf(qpb_parse("Lanczos max vectors"), "%d", &Lanczos_max_vectors)!=1)
+    {
+      error("error parsing for %s\n",
+	    "Lanczos max vectors");
+      exit(QPB_PARSER_ERROR);
+    }
+
+  /* Number of low modes of X^2 deflated in the sign function
+     (0 => no Lanczos and no deflation); the library checks its range. */
+  int defl_k;
+  if(sscanf(qpb_parse("Deflation k"), "%d", &defl_k)!=1)
+    {
+      error("error parsing for %s\n",
+	    "Deflation k");
+      exit(QPB_PARSER_ERROR);
+    }
+
   int use_preconditioning;
   char prec_toggle[256];
   if(sscanf(qpb_parse("Preconditioning"), "%s", prec_toggle) != 1)
@@ -703,7 +723,17 @@ main(int argc, char *argv[])
   qpb_double scaling_factor;
   if(sscanf(qpb_parse("Scaling factor"), "%lf", &scaling_factor)!=1)
   {
-    error("error parsing for %s\n", "Mu");
+    error("error parsing for %s\n", "Scaling factor");
+    exit(QPB_PARSER_ERROR);
+  }
+
+  /* "Scaling factor" is mu of the outer operator (the one that is inverted);
+     "Preconditioner scaling factor" is mu of both preconditioner levels. */
+  qpb_double prec_scaling_factor;
+  if(sscanf(qpb_parse("Preconditioner scaling factor"), "%lf",
+            &prec_scaling_factor)!=1)
+  {
+    error("error parsing for %s\n", "Preconditioner scaling factor");
     exit(QPB_PARSER_ERROR);
   }
 
@@ -808,7 +838,8 @@ main(int argc, char *argv[])
   print(" rho = %.2f\n", rho);
   print(" KL class = %d\n", 11);
   print(" KL iters = %d\n", kl_iters);
-  print(" Mu = %.3f\n", scaling_factor);
+  print(" Mu = %.15g\n", scaling_factor);
+  print(" Preconditioner Mu = %.15g\n", prec_scaling_factor);
   switch(solver)
   {
   case BICGSTAB:
@@ -834,6 +865,8 @@ main(int argc, char *argv[])
   print(" Inner max solver iters = %d\n", ms_max_iters);
   print(" Lanczos epsilon = %e\n", Lanczos_epsilon);
   print(" Lanczos max iters = %d\n", Lanczos_max_iters);
+  print(" Lanczos max vectors = %d\n", Lanczos_max_vectors);
+  print(" Deflation k = %d\n", defl_k);
   if(use_preconditioning) {
     print(" Preconditioning = yes\n");
     print(" Preconditioner solver epsilon = %e\n", prec_epsilon);
@@ -1043,10 +1076,12 @@ main(int argc, char *argv[])
   qpb_double t = qpb_stop_watch(0);
 
   qpb_overlap_kl_pfrac_init(solver_arg_links, clover_term, kl_class, kl_iters,
-                  rho, c_sw, mass, scaling_factor,
+                  rho, c_sw, mass, scaling_factor, prec_scaling_factor,
                   ms_epsilon, prec_ms_epsilon, ms_max_iters,
                   prec_epsilon, prec_max_iter,
-                  Lanczos_epsilon, Lanczos_max_iters);
+                  defl_k, Lanczos_epsilon, Lanczos_max_vectors);
+  qpb_double t_overhead = qpb_stop_watch(t);
+  print(" Total overhead time: %f sec\n", t_overhead);
 
   for(int i=0; i<n_spinors; i++)
   {

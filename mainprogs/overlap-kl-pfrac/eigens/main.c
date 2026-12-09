@@ -414,7 +414,7 @@ main(int argc, char *argv[])
     }
   print(" KL class = %d\n", 11);
   print(" KL iters = %d\n", kl_iters);
-  print(" Mu = %.3f\n", scaling_factor);
+  print(" Mu = %.15g\n", scaling_factor);
 
   qpb_rng_init(seed);
   problem_params.timebc = timebc;
@@ -491,8 +491,17 @@ main(int argc, char *argv[])
       break;
     }
 
+  /* No preconditioner (prec_max_iter = 0) and no sign-function deflation
+     (k = 0): this program has its own Lanczos, and "Lanczos epsilon" /
+     "Lanczos max iters" belong to it. */
+  qpb_double t_overhead = qpb_stop_watch(0);
   qpb_overlap_kl_pfrac_init(solver_arg_links, clover_term, kl_class, kl_iters, \
-                          rho, c_sw, mass, scaling_factor, epsilon, max_iters);
+                          rho, c_sw, mass, scaling_factor, 1.0, \
+                          epsilon, epsilon, max_iters, \
+                          epsilon, 0, \
+                          0, 0., 0);
+  t_overhead = qpb_stop_watch(t_overhead);
+  print(" Total overhead time: %f sec\n", t_overhead);
 
   /* Lanczos vectors */
   qpb_spinor_field r = qpb_spinor_field_init();

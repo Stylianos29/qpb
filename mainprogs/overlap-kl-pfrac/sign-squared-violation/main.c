@@ -281,7 +281,7 @@ main(int argc, char *argv[])
   qpb_double scaling_factor;
   if(sscanf(qpb_parse("Scaling factor"), "%lf", &scaling_factor)!=1)
   {
-    error("error parsing for %s\n", "Mu");
+    error("error parsing for %s\n", "Scaling factor");
     exit(QPB_PARSER_ERROR);
   }
 
@@ -300,6 +300,26 @@ main(int argc, char *argv[])
     {
       error("error parsing for %s\n",
 	    "Lanczos max iters");
+      exit(QPB_PARSER_ERROR);
+    }
+
+  /* "Lanczos max iters" is read and printed only; the deflation Lanczos is
+     capped by "Lanczos max vectors" (every Lanczos vector is kept). */
+  int Lanczos_max_vectors;
+  if(sscanf(qpb_parse("Lanczos max vectors"), "%d", &Lanczos_max_vectors)!=1)
+    {
+      error("error parsing for %s\n",
+	    "Lanczos max vectors");
+      exit(QPB_PARSER_ERROR);
+    }
+
+  /* Number of low modes of X^2 deflated in the sign function
+     (0 => no Lanczos and no deflation); the library checks its range. */
+  int defl_k;
+  if(sscanf(qpb_parse("Deflation k"), "%d", &defl_k)!=1)
+    {
+      error("error parsing for %s\n",
+	    "Deflation k");
       exit(QPB_PARSER_ERROR);
     }
 
@@ -358,6 +378,8 @@ main(int argc, char *argv[])
   print(" Max solver iters = %d\n", max_iters);
   print(" Lanczos epsilon = %e\n", Lanczos_epsilon);
   print(" Lanczos max iters = %d\n", Lanczos_max_iters);
+  print(" Lanczos max vectors = %d\n", Lanczos_max_vectors);
+  print(" Deflation k = %d\n", defl_k);
   switch(which_dslash_op)
     {
     case QPB_DSLASH_BRILLOUIN:
@@ -369,7 +391,7 @@ main(int argc, char *argv[])
     }
   print(" KL class = %d\n", 11);
   print(" KL iters = %d\n", kl_iters);
-  print(" Mu = %.3f\n", scaling_factor);
+  print(" Mu = %.15g\n", scaling_factor);
   
   qpb_rng_init(seed);
   problem_params.timebc = timebc;
@@ -466,11 +488,14 @@ main(int argc, char *argv[])
      evaluates the partial fraction.  This program only applies sign(X) forward,
      never the preconditioned inverter, so the preconditioner is switched off
      (prec_max_iter = 0) and its tolerances are inert. */
+  qpb_double t_overhead = qpb_stop_watch(0);
   qpb_overlap_kl_pfrac_init(solver_arg_links, clover_term, kl_class, kl_iters,
-                          rho, c_sw, mass, scaling_factor,
+                          rho, c_sw, mass, scaling_factor, 1.0,
                           epsilon, epsilon, max_iters,
                           epsilon, 0,
-                          Lanczos_epsilon, Lanczos_max_iters);
+                          defl_k, Lanczos_epsilon, Lanczos_max_vectors);
+  t_overhead = qpb_stop_watch(t_overhead);
+  print(" Total overhead time: %f sec\n", t_overhead);
 
   qpb_double t = qpb_stop_watch(0);
   for(int i=0; i<n_vec; i++)
