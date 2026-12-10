@@ -839,7 +839,6 @@ main(int argc, char *argv[])
   print(" KL class = %d\n", 11);
   print(" KL iters = %d\n", kl_iters);
   print(" Mu = %.15g\n", scaling_factor);
-  print(" Preconditioner Mu = %.15g\n", prec_scaling_factor);
   switch(solver)
   {
   case BICGSTAB:
@@ -872,6 +871,7 @@ main(int argc, char *argv[])
     print(" Preconditioner solver epsilon = %e\n", prec_epsilon);
     print(" Preconditioner MSCG epsilon = %e\n", prec_ms_epsilon);
     print(" Preconditioner max iters = %d\n", prec_max_iter);
+    print(" Preconditioner Mu = %.15g\n", prec_scaling_factor);
   } else {
     print(" Preconditioning = no\n");
   }
