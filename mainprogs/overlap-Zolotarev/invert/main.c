@@ -113,7 +113,26 @@ main(int argc, char *argv[])
 	}
       break;
     case INVERT_PROPAGATOR:
-	    n_spinors = 12;
+      /* Optional: solve only the first N of the 12 spin-colour sources,
+         ordered spin-major (s = spin*NC + col). Default: all 12. */
+      n_spinors = 12;
+      {
+        char *ns = qpb_parse_optional("Number of spinors");
+        if(ns != NULL)
+          {
+            if(sscanf(ns, "%d", &n_spinors)!=1)
+              {
+                error("error parsing for %s\n",
+                      "Number of spinors");
+                exit(QPB_PARSER_ERROR);
+              }
+            if(n_spinors < 1 || n_spinors > 12)
+              {
+                error("Number of spinors must be in [1, 12], quitting\n");
+                exit(QPB_PARAMETERS_ERROR);
+              }
+          }
+      }
       break;
     }
 
@@ -415,7 +434,7 @@ main(int argc, char *argv[])
 		    "Point source coords");
 	      exit(QPB_PARSER_ERROR);
 	    }
-	  for(int s=0; s<n_spinors; s++) /* n_spinors == 12 in INVERT_PROPAGATOR mode */
+	  for(int s=0; s<n_spinors; s++) /* n_spinors <= 12 in INVERT_PROPAGATOR mode */
 	    {
 	      int col = s%NC;
 	      int sp = s/NC;
