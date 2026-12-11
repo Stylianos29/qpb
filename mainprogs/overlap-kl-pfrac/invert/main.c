@@ -683,6 +683,13 @@ main(int argc, char *argv[])
   qpb_double prec_ms_epsilon = 0.0;
   if(use_preconditioning)
   {
+    /* The preconditioner is the order-(n-1) overlap; at n = 1 that is the
+       order-0 operator, which can make the L1 BiCGStab break down (NaN). */
+    if(kl_iters < 2)
+      {
+        error("Preconditioning requires KL iters >= 2, quitting\n");
+        exit(QPB_PARAMETERS_ERROR);
+      }
     if(sscanf(qpb_parse("Preconditioner solver epsilon"), "%lf", &prec_epsilon)!=1)
       {
         error("error parsing for %s\n",
