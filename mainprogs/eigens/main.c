@@ -247,6 +247,11 @@ main(int argc, char *argv[])
 	    "Lanczos max iters");
       exit(QPB_PARSER_ERROR);
     }
+  if(max_iters < 2)
+    {
+      error("Lanczos max iters must be at least 2, quitting\n");
+      exit(QPB_PARAMETERS_ERROR);
+    }
   qpb_finalize_parser();
 
   /* initialize cartesian grid and index tables */
@@ -382,8 +387,9 @@ main(int argc, char *argv[])
 
   qpb_lanczos(a, b, solver_arg_links, clover_term, kappa, c_sw, 1);
   qpb_double lambda = 0, dlambda, lambda0 = 1e3;
-  int i = 0;
-  for(i=1; 1<max_iters; i++)
+  int i = 0, converged = 0;
+  /* a, b and eig hold max_iters entries; step i fills entry i */
+  for(i=1; i<max_iters; i++)
     {
       qpb_lanczos(a, b, solver_arg_links, clover_term, kappa, c_sw, -1);
       tridiag_eigenv(eig, a, b, i+1);
@@ -393,13 +399,22 @@ main(int argc, char *argv[])
       print(" iter = %4d, CN = %e/%e = %e (change = %e, target = %e)\n",
 	    i+1, eig[i], eig[0], eig[i]/eig[0], dlambda, epsilon);
       if(dlambda < epsilon*0.5)
-	break;
+	{
+	  converged = 1;
+	  break;
+	}
       lambda0 = lambda;
+    }
+  if(!converged)
+    {
+      i = max_iters-1;  /* last step computed */
+      print(" Not converged after Lanczos max iters = %d, "
+	    "reporting the last estimates\n", max_iters);
     }
   t = qpb_stop_watch(t);
   print(" Done, kappa = %g, CN = %+f, in t = %g sec\n", kappa, lambda, t);
 
-  for(int j=0; j<numb_eigv; j++)
+  for(int j=0; j<numb_eigv && j<=i; j++)
     print(" %3d %e %e\n", j, eig[j], eig[i-j]);
 
   qpb_lanczos_finalize();
