@@ -252,6 +252,14 @@ main(int argc, char *argv[])
       error("Lanczos max iters must be at least 2, quitting\n");
       exit(QPB_PARAMETERS_ERROR);
     }
+  /* the convergence test compares the numb_eigv lowest Ritz values of two
+     consecutive steps, so the first test needs numb_eigv+1 Lanczos steps */
+  if(numb_eigv < 1 || numb_eigv > max_iters-1)
+    {
+      error("Number of eigenvalues must be between 1 and "
+	    "Lanczos max iters - 1 = %d, quitting\n", max_iters-1);
+      exit(QPB_PARAMETERS_ERROR);
+    }
   qpb_finalize_parser();
 
   /* initialize cartesian grid and index tables */
@@ -385,26 +393,59 @@ main(int argc, char *argv[])
   b = qpb_alloc(sizeof(qpb_double)*max_iters);
   eig = qpb_alloc(sizeof(qpb_double)*max_iters);
 
+  /* Convergence test, the same as the KL deflation build in
+     lib/qpb_overlap_kl_pfrac.c: each of the numb_eigv lowest Ritz values
+     and lambda_max must, on its own, satisfy
+       |theta - theta_prev| / |theta + theta_prev| < epsilon/2
+     between two consecutive Lanczos steps, i.e. change by less than epsilon
+     relative to the mean of the two estimates.  Only lambda_max is tracked
+     at the top: without reorthogonalization the next-highest Ritz values
+     pick up spurious copies of lambda_max and would not settle. */
+  qpb_double *eig_old = qpb_alloc(sizeof(qpb_double)*numb_eigv);
+  qpb_double eig_max_old = 0;
+
   qpb_lanczos(a, b, solver_arg_links, clover_term, kappa, c_sw, 1);
-  qpb_double lambda = 0, dlambda, lambda0 = 1e3;
-  int i = 0, converged = 0;
+  qpb_double lambda = 0;
+  int i = 0, have_prev = 0, converged = 0;
   /* a, b and eig hold max_iters entries; step i fills entry i */
   for(i=1; i<max_iters; i++)
     {
       qpb_lanczos(a, b, solver_arg_links, clover_term, kappa, c_sw, -1);
-      tridiag_eigenv(eig, a, b, i+1);
-
+      int m = i+1;  /* Lanczos dimension */
+      tridiag_eigenv(eig, a, b, m);
       lambda = eig[i] / eig[0];
-      dlambda = fabs(lambda - lambda0) / fabs(lambda + lambda0);
-      print(" iter = %4d, CN = %e/%e = %e (change = %e, target = %e)\n",
-	    i+1, eig[i], eig[0], eig[i]/eig[0], dlambda, epsilon);
-      if(dlambda < epsilon*0.5)
+
+      if(m < numb_eigv)
+	continue;
+
+      if(have_prev)
 	{
-	  converged = 1;
-	  break;
+	  qpb_double dmax = 0;
+	  for(int c=0; c<numb_eigv; c++)
+	    {
+	      qpb_double d = fabs(eig[c] - eig_old[c])
+		           / fabs(eig[c] + eig_old[c]);
+	      if(d > dmax) dmax = d;
+	    }
+	  qpb_double dmx = fabs(eig[i] - eig_max_old)
+	                 / fabs(eig[i] + eig_max_old);
+	  if(dmx > dmax) dmax = dmx;
+
+	  print(" iter = %4d, CN = %e/%e = %e (change = %e, target = %e)\n",
+		m, eig[i], eig[0], lambda, dmax, epsilon);
+	  if(dmax < epsilon*0.5)
+	    {
+	      converged = 1;
+	      break;
+	    }
 	}
-      lambda0 = lambda;
+
+      for(int c=0; c<numb_eigv; c++)
+	eig_old[c] = eig[c];
+      eig_max_old = eig[i];
+      have_prev = 1;
     }
+  free(eig_old);
   if(!converged)
     {
       i = max_iters-1;  /* last step computed */
