@@ -61,6 +61,7 @@
 #include <qpb_apply_clover_bri_dslash.h>
 #include <qpb_plaquette.h>
 #include <qpb_lanczos.h>
+#include <qpb_kernel_modes.h>
 #include <qpb_bicgstab.h>
 #include <qpb_bicgstab_kl11_mult.h>
 #include <qpb_bicgstab_kl11kl11_mult.h>

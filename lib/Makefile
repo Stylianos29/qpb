@@ -75,6 +75,7 @@ SOURCES = qpb_init\
 	qpb_bicgstab_overlap_outer\
 	qpb_mscongrad\
 	qpb_congrad\
+	qpb_kernel_modes\
 	qpb_overlap_kl\
 	qpb_overlap_Chebyshev\
 	qpb_overlap_kl_sfrac\
