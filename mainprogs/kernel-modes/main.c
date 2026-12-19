@@ -460,7 +460,7 @@ main(int argc, char *argv[])
   t = qpb_stop_watch(t);
 
   qpb_kernel_modes_print(lambda, res, n_modes);
-  print(" X^2 Ritz values: theta_%d = %.12e, theta_max = %.12e\n",
+  print(" X^2 Ritz values: theta_%d = %e, theta_max = %e\n",
 	n_modes+1, theta_next, theta_max);
   print(" Total number of Lanczos algorithm iterations = %d\n", n_vectors);
   print(" Kernel modes built in t = %f sec\n", t);

@@ -51,6 +51,23 @@
    diagonalizes the full tridiagonal matrix. */
 #define LANCZOS_TEST_INTERVAL 10
 
+/* Steps of the preliminary Lanczos pass that sets up the Chebyshev filter. */
+#define FILTER_SETUP_STEPS 200
+
+/* The filter amplifies the highest wanted mode by about this much, relative to
+   the bound 1 on the modes it damps. */
+#define FILTER_AMPLIFICATION 20.
+#define FILTER_MAX_DEGREE 300
+
+/* y = T_degree( (high + low - 2 X^2)/(high - low) ) x :  at most 1 in magnitude
+   for eigenvalues of X^2 in [low, high], growing steeply below "low". */
+typedef struct {
+  int degree;
+  qpb_double low;
+  qpb_double high;
+  qpb_spinor_field work[4];
+} chebyshev_filter;
+
 /* Largest deviation of V^dag V from 1 accepted for stored modes. */
 #define ORTHONORMALITY_LIMIT 1e-10
 
@@ -292,6 +309,17 @@ tridiag_eigenvv(gsl_vector *eval, gsl_matrix *evec,
 }
 
 
+/* x = sum_i evec[i][col] basis[i],  i = 0..m-1 */
+static void
+lift(qpb_spinor_field x, qpb_spinor_field *basis, gsl_matrix *evec, int m, int col)
+{
+  qpb_spinor_field_set_zero(x);
+  for(int i=0; i<m; i++)
+    qpb_spinor_axpy(x, (qpb_complex){gsl_matrix_get(evec, i, col), 0.}, basis[i], x);
+  return;
+}
+
+
 /* Removes from x its components along basis[0..n-1], twice for stability. */
 static void
 orthogonalize(qpb_spinor_field x, qpb_spinor_field *basis, int n)
@@ -317,29 +345,181 @@ normalize(qpb_spinor_field x)
 }
 
 
+static void
+apply_filter(qpb_spinor_field y, qpb_spinor_field x, chebyshev_filter *filter,
+	     qpb_kernel *kernel)
+{
+  qpb_spinor_field prev = filter->work[0];
+  qpb_spinor_field cur  = filter->work[1];
+  qpb_spinor_field next = filter->work[2];
+  qpb_spinor_field tmp  = filter->work[3];
+  qpb_double h = 0.5*(filter->high - filter->low);
+  qpb_double c = 0.5*(filter->high + filter->low)/h;
+
+  /* T_0 x = x ,  T_1 x = (c - X^2/h) x ,  T_{j+1} x = 2 (c - X^2/h) T_j x - T_{j-1} x */
+  qpb_spinor_xeqy(prev, x);
+  X_op(tmp, x, kernel);
+  X_op(cur, tmp, kernel);
+  qpb_spinor_axpby(cur, (qpb_complex){c, 0.}, x, (qpb_complex){-1./h, 0.}, cur);
+  for(int j=1; j<filter->degree; j++)
+    {
+      X_op(tmp, cur, kernel);
+      X_op(next, tmp, kernel);
+      qpb_spinor_axpby(next, (qpb_complex){2.*c, 0.}, cur,
+		       (qpb_complex){-2./h, 0.}, next);
+      qpb_spinor_axpy(next, (qpb_complex){-1., 0.}, prev, next);
+
+      qpb_spinor_field swap = prev;
+      prev = cur;
+      cur = next;
+      next = swap;
+    }
+  qpb_spinor_xeqy(y, cur);
+
+  return;
+}
+
+
+/* Chooses the filter for the n_modes lowest modes of X^2 and returns theta_max,
+   the highest eigenvalue of X^2.
+
+   A plain Lanczos pass on X^2, with no re-orthogonalization and no vector kept,
+   gives the upper end of the spectrum.  It also counts the modes: the squared
+   first component of a tridiagonal eigenvector is the weight of the random start
+   vector near that Ritz value, which is the fraction of all the modes there. */
+static qpb_double
+setup_filter(chebyshev_filter *filter, int n_modes, qpb_kernel *kernel)
+{
+  for(int i=0; i<4; i++)
+    {
+      filter->work[i] = qpb_spinor_field_init();
+      qpb_spinor_field_set_zero(filter->work[i]);
+    }
+  qpb_spinor_field old = filter->work[0];
+  qpb_spinor_field cur = filter->work[1];
+  qpb_spinor_field av  = filter->work[2];
+  qpb_spinor_field tmp = filter->work[3];
+
+  qpb_double alpha[FILTER_SETUP_STEPS], beta[FILTER_SETUP_STEPS];
+  int m = 0;
+  qpb_spinor_field_set_random(cur);
+  normalize(cur);
+  while(m < FILTER_SETUP_STEPS)
+    {
+      X_op(tmp, cur, kernel);
+      X_op(av,  tmp, kernel);
+      if(m > 0)
+	qpb_spinor_axpy(av, (qpb_complex){-beta[m-1], 0.}, old, av);
+      qpb_complex_double a;
+      qpb_spinor_xdoty(&a, cur, av);
+      alpha[m] = a.re;
+      qpb_spinor_axpy(av, (qpb_complex){-alpha[m], 0.}, cur, av);
+      qpb_double bb;
+      qpb_spinor_xdotx(&bb, av);
+      if(!isfinite(bb))
+	{
+	  error(" Kernel modes: X^2 gives non-finite numbers, check the gauge "
+		"configuration and its format, quiting\n");
+	  exit(QPB_PARAMETERS_ERROR);
+	}
+      beta[m] = sqrt(bb);
+      m++;
+      if(beta[m-1] < 1e-12)
+	break;
+      qpb_spinor_xeqy(old, cur);
+      qpb_spinor_ax(cur, (qpb_complex){1./beta[m-1], 0.}, av);
+    }
+  if(m < 3)
+    {
+      error(" Kernel modes: X^2 has too few distinct eigenvalues, quiting\n");
+      exit(QPB_PARAMETERS_ERROR);
+    }
+
+  gsl_vector *eval = gsl_vector_alloc(m);
+  gsl_matrix *evec = gsl_matrix_alloc(m, m);
+  tridiag_eigenvv(eval, evec, alpha, beta, m);
+
+  /* Damp up to just above the spectrum: beyond "high" the filter would grow
+     again.  The pass overshoots the top by at most the added Ritz residual. */
+  qpb_double theta_max = gsl_vector_get(eval, m-1);
+  filter->high = 1.01*(theta_max
+		       + beta[m-1]*fabs(gsl_matrix_get(evec, m-1, m-1)));
+
+  /* theta_n: about n_modes modes below.  "low": about twice as many, plus a
+     margin for the statistical error of the count when n_modes is small. */
+  qpb_double dim = NC*NS;
+  for(int d=0; d<ND; d++)
+    dim *= problem_params.g_dim[d];
+  int i_n = -1, i_low = -1;
+  qpb_double count = 0.;
+  for(int i=0; i<m && i_low<0; i++)
+    {
+      count += dim*pow(gsl_matrix_get(evec, 0, i), 2);
+      if(i_n < 0 && count >= n_modes)
+	i_n = i;
+      if(count >= 2*n_modes + 10)
+	i_low = i;
+    }
+  if(i_low < 0 || i_low > m-2)
+    i_low = m-2;
+  if(i_n < 0)
+    i_n = i_low;
+  qpb_double theta_n = gsl_vector_get(eval, i_n);
+
+  /* T_d(y) = cosh(d acosh(y)) for y > 1.  The degree grows without limit as
+     theta_n approaches "low"; raise "low" if they are too close. */
+  qpb_double degree = FILTER_MAX_DEGREE;
+  for(;; i_low++)
+    {
+      filter->low = gsl_vector_get(eval, i_low);
+      qpb_double y = (filter->high + filter->low - 2.*theta_n)
+	/ (filter->high - filter->low);
+      if(y > 1.)
+	degree = ceil(acosh(FILTER_AMPLIFICATION)/acosh(y));
+      if((y > 1. && degree <= FILTER_MAX_DEGREE) || i_low == m-2)
+	break;
+    }
+  filter->degree = (degree < FILTER_MAX_DEGREE) ? (int)degree : FILTER_MAX_DEGREE;
+  /* An odd polynomial is negative above "high", so that a mode there could
+     never be taken for one of the wanted modes. */
+  filter->degree |= 1;
+
+  gsl_vector_free(eval);
+  gsl_matrix_free(evec);
+
+  print(" Kernel modes: Chebyshev filter of degree %d, damping theta in "
+	"[%e, %e]\n", filter->degree, filter->low, filter->high);
+
+  return theta_max;
+}
+
+
 /* Builds the n_modes eigenmodes of X of lowest |lambda| into V (fields
    initialised by the caller), with their lambda and res = ||X v - lambda v||.
 
-   Lanczos on X^2 with full re-orthogonalization, so every Lanczos vector is
-   kept in memory (at most max_vectors).  With theta_i the Ritz values, s_{m,i}
-   the last component of the i-th eigenvector of the tridiagonal matrix and
-   n = n_modes, the pass ends when
+   Lanczos on a Chebyshev polynomial p(X^2) with full re-orthogonalization, so
+   every Lanczos vector is kept in memory (at most max_vectors).  p damps all but
+   the low end of the spectrum and decreases with theta there, so the lowest
+   modes of X^2 are the highest ones of p(X^2), and well separated.  Lanczos on
+   X^2 itself needs many more vectors when the low modes are close to each other
+   compared with theta_max.
 
-       beta_m |s_{m,i}| / ( sqrt(theta_i) sqrt(theta_{n+1}) )  <  epsilon
+   With mu_i the Ritz values of p(X^2) and s_{m,i} the last component of the i-th
+   eigenvector of the tridiagonal matrix, the pass ends when
 
-   for i = 1..n.  beta_m |s_{m,i}| is the residual of X^2, known at no extra
-   kernel application; (X + lambda_i)^{-1} turns it into that of X, which
-   outside the span of V costs at most about 1/|lambda_{n+1}|.  (Dividing by
-   theta_i instead would put the target below rounding error for exceptionally
-   small modes.)  Then ||X v - lambda v|| / |lambda| < epsilon is verified
-   explicitly; if a mode fails, the pass continues.
+       beta_m |s_{m,i}| / mu_i  <  epsilon   and   mu_i > 1
 
-   An exactly degenerate eigenvalue is found only once, as in any Lanczos with
-   a single start vector.  This matters for the unit gauge field only.
+   for i = 1..n_modes (mu_i > 1: the mode lies below the damped range) and then
+   ||X v - lambda v|| / |lambda| < epsilon, computed explicitly, holds too.  The
+   second test decides; if a mode fails it, the pass continues.
+
+   Not for the unit gauge field: there X^2 has exactly degenerate modes from
+   +lambda and -lambda, of which Lanczos finds arbitrary mixtures.  These are
+   not eigenmodes of X, so the second test fails until max_vectors is reached.
 
    Stops the program if max_vectors is reached first.
-   Returns the number of Lanczos vectors; theta_next = theta_{n+1} is the lowest
-   Ritz value of X^2 above the modes and theta_max the highest one. */
+   Returns the number of Lanczos vectors; theta_next is the lowest eigenvalue of
+   X^2 above the modes and theta_max the highest one. */
 int
 qpb_kernel_modes_build(qpb_spinor_field *V, qpb_double *lambda, qpb_double *res,
 		       int n_modes, qpb_double epsilon, int max_vectors,
@@ -364,12 +544,13 @@ qpb_kernel_modes_build(qpb_spinor_field *V, qpb_double *lambda, qpb_double *res,
       exit(QPB_PARAMETERS_ERROR);
     }
 
+  chebyshev_filter filter;
+  *theta_max = setup_filter(&filter, n, kernel);
+
   /* Lanczos vectors, allocated only as far as the iteration reaches */
   qpb_spinor_field *lv = qpb_alloc(sizeof(qpb_spinor_field)*max_vectors);
   qpb_spinor_field av  = qpb_spinor_field_init();
-  qpb_spinor_field tmp = qpb_spinor_field_init();
   qpb_spinor_field_set_zero(av);
-  qpb_spinor_field_set_zero(tmp);
   qpb_double *alpha = qpb_alloc(sizeof(qpb_double)*max_vectors);
   qpb_double *beta  = qpb_alloc(sizeof(qpb_double)*max_vectors);
 
@@ -377,14 +558,13 @@ qpb_kernel_modes_build(qpb_spinor_field *V, qpb_double *lambda, qpb_double *res,
   qpb_spinor_field_set_random(lv[0]);
   normalize(lv[0]);
 
-  int m = 0, converged = 0, worst = 0;
+  int m = 0, converged = 0, worst = 0, found = 0;
   qpb_double worst_res = 0.;
 
   while(!converged)
     {
-      /* av = X^2 v_m - beta_{m-1} v_{m-1} - alpha_m v_m */
-      X_op(tmp, lv[m], kernel);
-      X_op(av,  tmp, kernel);
+      /* av = p(X^2) v_m - beta_{m-1} v_{m-1} - alpha_m v_m */
+      apply_filter(av, lv[m], &filter, kernel);
       if(m > 0)
 	qpb_spinor_axpy(av, (qpb_complex){-beta[m-1], 0.}, lv[m-1], av);
       qpb_complex_double a;
@@ -401,39 +581,30 @@ qpb_kernel_modes_build(qpb_spinor_field *V, qpb_double *lambda, qpb_double *res,
 	{
 	  gsl_vector *eval = gsl_vector_alloc(m);
 	  gsl_matrix *evec = gsl_matrix_alloc(m, m);
-	  tridiag_eigenvv(eval, evec, alpha, beta, m);
-	  *theta_next = gsl_vector_get(eval, n);
-	  *theta_max  = gsl_vector_get(eval, m-1);
+	  tridiag_eigenvv(eval, evec, alpha, beta, m);   /* wanted modes: last */
 
 	  worst_res = 0.;
+	  found = 0;
 	  for(int i=0; i<n; i++)
 	    {
-	      qpb_double r = beta[m-1]*fabs(gsl_matrix_get(evec, m-1, i))
-		/ sqrt(fabs(gsl_vector_get(eval, i))*(*theta_next));
+	      found += gsl_vector_get(eval, m-1-i) > 1.;
+	      qpb_double r = beta[m-1]*fabs(gsl_matrix_get(evec, m-1, m-1-i))
+		/ fabs(gsl_vector_get(eval, m-1-i));
 	      if(!(r <= worst_res))
 		{
 		  worst_res = r;
 		  worst = i;
 		}
 	    }
-	  if(m % (2*LANCZOS_TEST_INTERVAL) == 0)
-	    {
-	      print("   m = %4d, theta_1 = %e, theta_%d = %e, "
-		    "max residual estimate = %e (target = %e)\n",
-		    m, gsl_vector_get(eval, 0), n+1, *theta_next,
-		    worst_res, epsilon);
-	    }
+	  print("   m = %4d, max residual estimate = %e (target = %e)\n",
+		m, worst_res, epsilon);
 
-	  if(worst_res < epsilon)
+	  if(worst_res < epsilon && found == n)
 	    {
 	      /* lift:  V_c = sum_i evec[i][c] v_i */
 	      for(int c=0; c<n; c++)
 		{
-		  qpb_spinor_field_set_zero(V[c]);
-		  for(int i=0; i<m; i++)
-		    qpb_spinor_axpy(V[c],
-				    (qpb_complex){gsl_matrix_get(evec, i, c), 0.},
-				    lv[i], V[c]);
+		  lift(V[c], lv, evec, m, m-1-c);
 		  orthogonalize(V[c], V, c);
 		  normalize(V[c]);
 		}
@@ -455,6 +626,17 @@ qpb_kernel_modes_build(qpb_spinor_field *V, qpb_double *lambda, qpb_double *res,
 		}
 	    }
 
+	  if(converged)
+	    {
+	      /* theta_next = ||X u||^2 of the next Ritz vector u */
+	      qpb_spinor_field u = filter.work[0], Xu = filter.work[1];
+	      lift(u, lv, evec, m, m-1-n);
+	      orthogonalize(u, V, n);
+	      normalize(u);
+	      X_op(Xu, u, kernel);
+	      qpb_spinor_xdotx(theta_next, Xu);
+	    }
+
 	  gsl_vector_free(eval);
 	  gsl_matrix_free(evec);
 	}
@@ -464,9 +646,17 @@ qpb_kernel_modes_build(qpb_spinor_field *V, qpb_double *lambda, qpb_double *res,
 
       if(m == max_vectors)
 	{
-	  error(" Kernel modes: reached Lanczos max vectors = %d without reaching "
-		"eps = %e (mode %d: ||res||/|lambda| = %e), quiting\n",
-		max_vectors, epsilon, worst, worst_res);
+	  if(found < n)
+	    {
+	      error(" Kernel modes: reached Lanczos max vectors = %d with only %d "
+		    "of the %d modes found, quiting\n", max_vectors, found, n);
+	    }
+	  else
+	    {
+	      error(" Kernel modes: reached Lanczos max vectors = %d without "
+		    "reaching eps = %e (mode %d: relative residual = %e), quiting\n",
+		    max_vectors, epsilon, worst, worst_res);
+	    }
 	  exit(QPB_PARAMETERS_ERROR);
 	}
 
@@ -490,7 +680,8 @@ qpb_kernel_modes_build(qpb_spinor_field *V, qpb_double *lambda, qpb_double *res,
     qpb_spinor_field_finalize(lv[i]);
   free(lv);
   qpb_spinor_field_finalize(av);
-  qpb_spinor_field_finalize(tmp);
+  for(int i=0; i<4; i++)
+    qpb_spinor_field_finalize(filter.work[i]);
   free(alpha);
   free(beta);
 
