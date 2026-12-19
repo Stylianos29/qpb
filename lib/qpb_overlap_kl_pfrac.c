@@ -14,6 +14,7 @@
 #include <qpb_kl_defs.h>
 #include <qpb_overlap_kl_pfrac.h>
 #include <qpb_mscongrad.h>
+#include <qpb_kernel_modes.h>
 #include <math.h>
 #include <stdlib.h>
 
@@ -106,6 +107,9 @@
  *      Lanczos_max_vectors : cap on the Lanczos dimension m (every Lanczos
  *                            vector is kept in memory), k+1..QPB_KL_DEFL_MAX_VECTORS.
  *                            Reaching it without convergence stops the program.
+ *      modes_file          : if not NULL, the defl_k modes are read from this file
+ *                            (written by mainprogs/kernel-modes) instead of being
+ *                            built; the two Lanczos controls are then unused.
  * ========================================================================= */
 
 typedef qpb_complex_double cdbl;
@@ -558,6 +562,45 @@ build_deflation_subspace(int k, qpb_double Lanczos_epsilon,
 }
 
 
+/* Reads the k lowest eigenmodes of X from a file instead of building them.  As
+   eigenvectors of X itself, they make sign(V^dag X V) diagonal.  The modes must
+   be at least as accurate as the inner solver, whose ms_epsilon bounds the
+   SQUARED relative residual. */
+static void
+load_deflation_subspace(int k, char *modes_file, qpb_double ms_epsilon)
+{
+  qpb_kernel kernel;
+  kernel.gauge_ptr    = ov_params.gauge_ptr;
+  kernel.m_bare       = ov_params.m_bare;
+  kernel.c_sw         = ov_params.c_sw;
+  kernel.clover       = ov_params.clover;
+  kernel.g5_dslash_op = ov_params.g5_dslash_op;
+
+  defl_V     = qpb_alloc(sizeof(qpb_spinor_field)*k);
+  defl_signW = qpb_alloc(sizeof(cdbl)*k*k);
+  defl_a     = qpb_alloc(sizeof(cdbl)*k);
+  defl_b     = qpb_alloc(sizeof(cdbl)*k);
+  for(int i=0; i<k; i++)
+    {
+      defl_V[i] = qpb_spinor_field_init();
+      qpb_spinor_field_set_zero(defl_V[i]);
+    }
+
+  qpb_double *lambda = qpb_alloc(sizeof(qpb_double)*k);
+  qpb_kernel_modes_load(defl_V, lambda, k, modes_file, sqrt(ms_epsilon), &kernel);
+
+  for(int i=0; i<k; i++)
+    for(int j=0; j<k; j++)
+      defl_signW[i*k+j] = (cdbl){(i != j) ? 0. : (lambda[i] >= 0.) ? 1. : -1., 0.};
+  free(lambda);
+
+  defl_k = k;
+  defl_built = 1;
+
+  return;
+}
+
+
 void
 qpb_overlap_kl_pfrac_init(void * gauge, qpb_clover_term clover,
           enum qpb_kl_classes kl_class, int kl_iters, qpb_double rho,
@@ -565,7 +608,8 @@ qpb_overlap_kl_pfrac_init(void * gauge, qpb_clover_term clover,
           qpb_double prec_scaling_factor,
           qpb_double ms_epsilon, qpb_double prec_ms_epsilon, int ms_max_iters,
           qpb_double prec_epsilon, int prec_max_iter,
-          int defl_k_in, qpb_double Lanczos_epsilon, int Lanczos_max_vectors)
+          int defl_k_in, qpb_double Lanczos_epsilon, int Lanczos_max_vectors,
+          char *modes_file)
 {
   if(ov_params.initialized == QPB_OVERLAP_INITIALIZED)
     return;
@@ -582,7 +626,7 @@ qpb_overlap_kl_pfrac_init(void * gauge, qpb_clover_term clover,
             defl_k_in, QPB_KL_DEFL_MAX_K);
       exit(QPB_PARAMETERS_ERROR);
     }
-  if(defl_k_in > 0 &&
+  if(defl_k_in > 0 && modes_file == NULL &&
      (Lanczos_max_vectors < defl_k_in+1
       || Lanczos_max_vectors > QPB_KL_DEFL_MAX_VECTORS))
     {
@@ -720,8 +764,13 @@ qpb_overlap_kl_pfrac_init(void * gauge, qpb_clover_term clover,
      Build V (lowest k eigenvectors of X^2) and sign(V^dag X V) once, here.
      Reused by apply_gamma5_sign() at every level (they share X).  k = 0 runs
      no Lanczos and reproduces the plain path.
-     The Lanczos dimension is chosen by the convergence test, not prescribed. */
-  if(defl_k_in > 0)
+     The Lanczos dimension is chosen by the convergence test, not prescribed.
+     With a modes file, the modes are read from it instead. */
+  if(defl_k_in > 0 && modes_file != NULL)
+  {
+    load_deflation_subspace(defl_k_in, modes_file, ms_epsilon);
+  }
+  else if(defl_k_in > 0)
   {
     int Lanczos_iters = build_deflation_subspace(defl_k_in, Lanczos_epsilon,
                                                  Lanczos_max_vectors);

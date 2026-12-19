@@ -662,6 +662,18 @@ main(int argc, char *argv[])
       exit(QPB_PARSER_ERROR);
     }
 
+  /* Optional: read the deflated modes from a file written by
+     mainprogs/kernel-modes, instead of building them here. */
+  char modes_file[QPB_MAX_STRING];
+  char *modes_file_key = qpb_parse_optional("Kernel modes file");
+  int use_modes_file = (modes_file_key != NULL);
+  if(use_modes_file && sscanf(modes_file_key, "%s", modes_file)!=1)
+    {
+      error("error parsing for %s\n",
+	    "Kernel modes file");
+      exit(QPB_PARSER_ERROR);
+    }
+
   int use_preconditioning;
   char prec_toggle[256];
   if(sscanf(qpb_parse("Preconditioning"), "%s", prec_toggle) != 1)
@@ -892,6 +904,10 @@ main(int argc, char *argv[])
   print(" Lanczos max iters = %d\n", Lanczos_max_iters);
   print(" Lanczos max vectors = %d\n", Lanczos_max_vectors);
   print(" Deflation k = %d\n", defl_k);
+  if(use_modes_file)
+    {
+      print(" Kernel modes file = %s\n", modes_file);
+    }
   if(use_preconditioning) {
     print(" Preconditioning = yes\n");
     print(" Preconditioner solver epsilon = %e\n", prec_epsilon);
@@ -1105,7 +1121,8 @@ main(int argc, char *argv[])
                   rho, c_sw, mass, scaling_factor, prec_scaling_factor,
                   ms_epsilon, prec_ms_epsilon, ms_max_iters,
                   prec_epsilon, prec_max_iter,
-                  defl_k, Lanczos_epsilon, Lanczos_max_vectors);
+                  defl_k, Lanczos_epsilon, Lanczos_max_vectors,
+                  use_modes_file ? modes_file : NULL);
   qpb_double t_overhead = qpb_stop_watch(t);
   print(" Total overhead time: %f sec\n", t_overhead);
 

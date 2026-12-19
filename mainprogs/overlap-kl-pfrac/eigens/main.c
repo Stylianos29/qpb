@@ -499,7 +499,7 @@ main(int argc, char *argv[])
                           rho, c_sw, mass, scaling_factor, 1.0, \
                           epsilon, epsilon, max_iters, \
                           epsilon, 0, \
-                          0, 0., 0);
+                          0, 0., 0, NULL);
   t_overhead = qpb_stop_watch(t_overhead);
   print(" Total overhead time: %f sec\n", t_overhead);
 

@@ -15,7 +15,8 @@ void qpb_overlap_kl_pfrac_init(void *, qpb_clover_term, enum qpb_kl_classes,
      qpb_double /*prec_scaling_factor*/,
      qpb_double /*ms_epsilon*/, qpb_double /*prec_ms_epsilon*/, int /*ms_max_iters*/,
      qpb_double /*prec_epsilon*/, int /*prec_max_iter*/,
-     int /*defl_k*/, qpb_double /*Lanczos_epsilon*/, int /*Lanczos_max_vectors*/);
+     int /*defl_k*/, qpb_double /*Lanczos_epsilon*/, int /*Lanczos_max_vectors*/,
+     char * /*modes_file, or NULL*/);
 void qpb_overlap_kl_pfrac_finalize();
 
 void qpb_gamma5_sign_function_of_X_pfrac(qpb_spinor_field, qpb_spinor_field);

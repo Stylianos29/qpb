@@ -323,6 +323,18 @@ main(int argc, char *argv[])
       exit(QPB_PARSER_ERROR);
     }
 
+  /* Optional: read the deflated modes from a file written by
+     mainprogs/kernel-modes, instead of building them here. */
+  char modes_file[QPB_MAX_STRING];
+  char *modes_file_key = qpb_parse_optional("Kernel modes file");
+  int use_modes_file = (modes_file_key != NULL);
+  if(use_modes_file && sscanf(modes_file_key, "%s", modes_file)!=1)
+    {
+      error("error parsing for %s\n",
+	    "Kernel modes file");
+      exit(QPB_PARSER_ERROR);
+    }
+
   qpb_finalize_parser();
 
   /* initialize cartesian grid and index tables */
@@ -380,6 +392,10 @@ main(int argc, char *argv[])
   print(" Lanczos max iters = %d\n", Lanczos_max_iters);
   print(" Lanczos max vectors = %d\n", Lanczos_max_vectors);
   print(" Deflation k = %d\n", defl_k);
+  if(use_modes_file)
+    {
+      print(" Kernel modes file = %s\n", modes_file);
+    }
   switch(which_dslash_op)
     {
     case QPB_DSLASH_BRILLOUIN:
@@ -493,7 +509,8 @@ main(int argc, char *argv[])
                           rho, c_sw, mass, scaling_factor, 1.0,
                           epsilon, epsilon, max_iters,
                           epsilon, 0,
-                          defl_k, Lanczos_epsilon, Lanczos_max_vectors);
+                          defl_k, Lanczos_epsilon, Lanczos_max_vectors,
+                          use_modes_file ? modes_file : NULL);
   t_overhead = qpb_stop_watch(t_overhead);
   print(" Total overhead time: %f sec\n", t_overhead);
 
